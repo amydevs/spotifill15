@@ -21,7 +21,7 @@ LDFLAGS := -dynamiclib -fuse-ld=lld \
 SRCS := src/objc_runtime.s src/swift_existential.c src/constants.m src/methods.m \
         src/appintents_metadata.c src/duration.c src/foundation16_data.c
 SWIFT_SRCS := src/appintents.swift src/clock.swift src/foundation16.swift src/duration_format.swift \
-              src/regex.swift src/swiftui16.swift
+              src/regex.swift src/swiftui16.swift src/os16.swift src/hosting_configuration.swift
 SWIFT_OBJ := build/swift.o
 OUT  := build/libspotifill.dylib
 
