@@ -35,6 +35,13 @@ THEOS = os.environ.get("THEOS", os.path.expanduser("~/git/theos"))
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLYFILL_INSTALL_NAME = "@executable_path/Frameworks/libspotifill.dylib"
 PUBLIC_PREFIXES = ("/usr/lib/", "/System/Library/Frameworks/")
+# Symbols iOS 15 has, but that must go to libspotifill anyway (it forwards to the
+# originals): constrained-existential-aware type lookup and casts.
+OVERRIDES = {
+    "_swift_dynamicCast",
+    "_swift_getTypeByMangledNameInContext",
+    "_swift_getTypeByMangledNameInContextInMetadataState",
+}
 
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC, FAT_MAGIC_64 = 0xCAFEBABE, 0xCAFEBABF
@@ -217,7 +224,7 @@ class Imports:
 
 def patch_slice(sl, sdk_libs, exported, definers, polyfill_exports, min_os, log):
     stats = {"polyfill": [], "moved": [], "weakened": [], "weak_libs": [], "added_libs": [], "minos": None,
-             "xj": (0, 0, [])}
+             "xj": (0, 0, [], 0)}
 
     for off, cmd, _ in sl.commands():
         if cmd == LC_BUILD_VERSION and sl.u32(off + 8) in (2, 7):  # iOS, iOS simulator
@@ -251,7 +258,8 @@ def patch_slice(sl, sdk_libs, exported, definers, polyfill_exports, min_os, log)
         lib = names[ordinal - 1]
         if not system(lib) or lib == POLYFILL_INSTALL_NAME:
             continue
-        if ordinal not in absent and sym in exported(lib):
+        overridden = sym in OVERRIDES and sym in polyfill_exports and _ExtExistentialRewriter.keep_constrained
+        if ordinal not in absent and sym in exported(lib) and not overridden:
             continue
         if sym in polyfill_exports:
             if polyfill_ordinal is None:
@@ -261,6 +269,8 @@ def patch_slice(sl, sdk_libs, exported, definers, polyfill_exports, min_os, log)
                     raise RuntimeError("too many libraries to add libspotifill")
             imports.set(i, ordinal=polyfill_ordinal, weak=False)
             stats["polyfill"].append(sym)
+            if overridden:
+                stats.setdefault("overridden", []).append(sym)
             continue
         other = next((j + 1 for j, n in enumerate(names)
                       if system(n) and j + 1 not in absent and n != lib and sym in exported(n)), None)
@@ -415,12 +425,50 @@ class _ExtExistentialRewriter:
         except (KeyError, ValueError, struct.error):
             return None
 
+    keep_constrained = True
+
+    def whole_name_records(self, secs, addr, size, base):
+        """Names `<shape> <args> Xj [Sg]` referenced by explicit-length records.
+
+        These are resolved through swift_getTypeByMangledNameInContext, which
+        libspotifill overrides to build constrained-existential metadata that
+        keeps the generalization args (so casts stay correct); leave them as is."""
+        keep = set()
+        if not self.keep_constrained or ("__TEXT", "__const") not in secs:
+            return keep
+        caddr, csize, _ = secs[("__TEXT", "__const")]
+        cbase = self.sl.fileoff(caddr)
+        words = memoryview(self.buf)[cbase:cbase + csize - csize % 4].cast("i")
+        for w in range(len(words) - 1):
+            target = caddr + 4 * w + words[w]
+            length = words[w + 1]
+            if not (addr <= target < addr + size) or not (7 <= length < 512):
+                continue
+            o = base + (target - addr)
+            if self.buf[o] not in (SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE):
+                continue
+            name = bytes(self.buf[o:o + length])
+            if not (name.endswith(b"Xj") or name.endswith(b"XjSg")):
+                continue
+            t = 0  # token walk must land exactly on the end, with one shape ref
+            shapes = 0
+            while t < length:
+                shapes += self.buf[o + t] in (SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE)
+                t += _token_len(self.buf[o + t])
+            if t == length and shapes == 1 and self.buf[o + length] == 0:
+                keep.add(target)
+        words.release()
+        return keep
+
     def run(self, log):
         secs = self.sl.sections()
         if ("__TEXT", "__swift5_typeref") not in secs:
             return 0, 0, []
         addr, size, _ = secs[("__TEXT", "__swift5_typeref")]
         base = self.sl.fileoff(addr)
+        keep = self.whole_name_records(secs, addr, size, base)
+        self.kept = len(keep)
+        self.originals = {}  # name va -> original tokens (bytes, or (kind, absolute target))
         rewritten = {}  # name start va -> (old_len, new_len)
         skipped = []
         i, start = 0, 0
@@ -439,6 +487,22 @@ class _ExtExistentialRewriter:
             if info is None:
                 i += 1  # not a real reference (binary data in the section)
                 continue
+            if addr + start in keep and start == i and (addr + start) not in self.originals:
+                # Save the original `<shape> <args> Xj [Sg]` before rewriting it, for
+                # libspotifill's lookup override (see write_originals_blob).
+                k = i
+                while self.buf[base + k] != 0:
+                    k += _token_len(self.buf[base + k])
+                toks = []
+                t = i
+                while t < k:
+                    n = _token_len(self.buf[base + t])
+                    if n == 5:
+                        toks.append((self.buf[base + t], addr + t + 1 + struct.unpack_from("<i", self.buf, base + t + 1)[0]))
+                    else:
+                        toks.append(bytes(self.buf[base + t:base + t + n]))
+                    t += n
+                self.originals[addr + start] = toks
             # find the matching Xj; give up on nested extended existentials
             j, nested = i + 5, False
             while j + 1 < size and not (self.buf[base + j] == 0x58 and self.buf[base + j + 1] == 0x6A):
@@ -561,8 +625,60 @@ class _ExtExistentialRewriter:
         return len(rewritten), fixed, skipped
 
 
+ORIGINALS_MAGIC = b"SPFLXJ01"
+
+
+def write_originals_blob(sl, originals):
+    """Store original extended-existential names in the Mach-O header padding.
+
+    Layout (8-aligned, placed at the end of the padding so later load commands
+    don't collide): magic, u32 count, u32 pad, then per entry
+    {i32 rel->rewritten name, i32 rel->original copy, u32 original length},
+    followed by the copies (NUL-terminated, symbolic refs rebased). libspotifill
+    finds it by scanning the padding for the magic."""
+    if not originals:
+        return 0
+    text_vm = next(vm for vm, fo, fs in sl._segs if fo == 0 and fs > 0)  # __TEXT, not __PAGEZERO
+    header_end = 32 + sl.sizeofcmds
+    first = header_end + sl.header_room()  # first section's file offset
+    entries = sorted(originals.items())
+    copies_size = sum(sum(len(t) if isinstance(t, bytes) else 5 for t in toks) + 1 for _, toks in entries)
+    size = (16 + 12 * len(entries) + copies_size + 7) & ~7
+    start = (first - size) & ~7
+    if start < header_end + 0x1000:
+        raise RuntimeError("not enough header padding for the extended-existential table")
+    blob_va = text_vm + start
+    out = bytearray(ORIGINALS_MAGIC + struct.pack("<II", len(entries), 0))
+    copy_va = blob_va + 16 + 12 * len(entries)
+    copies = bytearray()
+    for name_va, toks in entries:
+        entry_va = blob_va + len(out)
+        this_copy_va = copy_va + len(copies)
+        length = 0
+        for t in toks:
+            if isinstance(t, bytes):
+                copies += t
+                length += len(t)
+            else:
+                kind, target = t
+                ref_va = copy_va + len(copies) + 1
+                copies += bytes([kind]) + struct.pack("<i", target - ref_va)
+                length += 5
+        copies += b"\0"
+        out += struct.pack("<iiI", name_va - entry_va, this_copy_va - (entry_va + 4), length)
+    out += copies
+    o = sl.base + start
+    if any(sl.buf[o:o + size]):
+        raise RuntimeError("header padding is not zero-filled")
+    sl.buf[o:o + len(out)] = out
+    return len(entries)
+
+
 def rewrite_extended_existentials(sl, log=print):
-    return _ExtExistentialRewriter(sl).run(log)
+    rw = _ExtExistentialRewriter(sl)
+    names, records, skipped = rw.run(log)
+    saved = write_originals_blob(sl, getattr(rw, "originals", {}))
+    return names, records, skipped, saved
 
 
 def macho_slices(buf):
@@ -655,8 +771,13 @@ def main():
     ap.add_argument("--sign", action="store_true", help="re-sign patched binaries with ldid")
     ap.add_argument("--ldid", help="ldid binary to use with --sign")
     ap.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
+    ap.add_argument("--no-constrained-casts", action="store_true",
+                    help="treat `any P<X>` as plain `any P` everywhere (no lookup/cast overrides); "
+                         "casts to constrained existentials then ignore X")
     args = ap.parse_args()
 
+    if args.no_constrained_casts:
+        _ExtExistentialRewriter.keep_constrained = False
     if not os.path.isfile(args.dylib):
         sys.exit(f"{args.dylib} not found; run `make` first")
     ldid = find_ldid(args.ldid) if args.sign else None
@@ -714,10 +835,12 @@ def main():
                 if st["minos"]:
                     print(f"  minos {st['minos'][0]} -> {st['minos'][1]}")
                 if st["polyfill"]:
-                    print(f"  {len(st['polyfill'])} imports -> libspotifill")
-                names_rw, records, xj_skipped = st["xj"]
-                if names_rw or xj_skipped:
+                    print(f"  {len(st['polyfill'])} imports -> libspotifill"
+                          + (f" ({len(st['overridden'])} runtime overrides)" if st.get("overridden") else ""))
+                names_rw, records, xj_skipped, kept = st["xj"]
+                if names_rw or xj_skipped or kept:
                     print(f"  rewrote {names_rw} extended-existential type names ({records} length records)"
+                          + (f"; {kept} originals saved for libspotifill's lookup override" if kept else "")
                           + (f"; {len(xj_skipped)} left as-is" if xj_skipped else ""))
                 for lib in st["added_libs"]:
                     print(f"  added load of {lib}")
