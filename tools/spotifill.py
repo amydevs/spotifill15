@@ -312,6 +312,52 @@ def _token_len(c):
     return 5 if 1 <= c <= 0x17 else 9 if 0x18 <= c <= 0x1F else 1
 
 
+def _name_tokens(buf, start, end):
+    """Split buf[start:end] into tokens: symbolic references (5/9 bytes) or single chars."""
+    out, t = [], start
+    while t < end:
+        n = _token_len(buf[t])
+        out.append(bytes(buf[t:t + n]))
+        t += n
+    return out
+
+
+def _substitution_nodes(tokens, va=None):
+    """Nodes the demangler registers as substitutions, in order, under the model:
+    Context symbolic references (0x01/0x02), bound generics ('G'), sugared
+    optionals ('Sg'). Each entry is (kind byte, absolute target) for a single
+    symbolic reference (copyable; needs `va`, the address of tokens[0]) or None
+    for a composite node. Returns (nodes, ok);
+    ok is False if the tokens contain constructs the model doesn't cover
+    (identifiers, multi-substitutions)."""
+    nodes, ok, k = [], True, 0
+    offsets = [0]
+    for t in tokens:
+        offsets.append(offsets[-1] + len(t))
+    while k < len(tokens):
+        t = tokens[k]
+        if len(t) > 1:
+            if t[0] in (0x01, 0x02):
+                target = None if va is None else va + offsets[k] + 1 + struct.unpack_from("<i", t, 1)[0]
+                nodes.append((t[0], target))
+        else:
+            ch = chr(t[0])
+            if ch == "G":
+                nodes.append(None)
+            elif ch == "S" and k + 1 < len(tokens):
+                if tokens[k + 1] == b"g":
+                    nodes.append(None)
+                k += 1  # standard substitution: S + one char
+            elif ch == "A":
+                if k + 1 >= len(tokens) or not tokens[k + 1].isupper():
+                    ok = False
+                k += 1  # substitution reference: no new node
+            elif ch.isdigit():
+                ok = False  # identifier (may register nominal types / word substitutions)
+        k += 1
+    return nodes, ok
+
+
 class _ExtExistentialRewriter:
     def __init__(self, sl):
         self.sl, self.buf = sl, sl.buf
@@ -428,29 +474,77 @@ class _ExtExistentialRewriter:
                 skipped.append(ref_va)
                 i += 5
                 continue
-            # shift the tail, rebasing its symbolic references
+            # Substitution references (`AA`, `AB`, ...) in the tail index nodes by
+            # position, so removing the generalization args and adding protocol refs
+            # renumbers them. Refs to nodes after the piece shift by
+            # (new_inside - old_inside); refs to nodes inside it (the dropped args)
+            # become literal copies of that node.
+            tail_tokens = _name_tokens(self.buf, base + sub_end, base + name_end)
+            has_subst = any(tt == b"A" for tt in tail_tokens)
+            remap = None
+            if has_subst:
+                prefix_nodes, ok1 = _substitution_nodes(_name_tokens(self.buf, base + start, base + i))
+                inside_nodes, ok2 = _substitution_nodes(_name_tokens(self.buf, base + i + 5, base + j),
+                                                        va=addr + i + 5)
+                new_inside = len(protos)
+                _, ok3 = _substitution_nodes(tail_tokens)
+                remap = (len(prefix_nodes), inside_nodes, new_inside) if ok1 and ok2 and ok3 else None
+                if remap is None:
+                    skipped.append(ref_va)
+                    i += 5
+                    continue
+            # rebuild the tail at its new position
             tail = bytearray()
-            t = sub_end
-            while t < name_end:
-                ct = self.buf[base + t]
-                n = _token_len(ct)
-                if n == 5:
-                    old_ref = addr + t + 1
-                    target = old_ref + struct.unpack_from("<i", self.buf, base + t + 1)[0]
-                    new_ref = addr + i + len(out) + len(tail) + 1
-                    tail += bytes([ct]) + struct.pack("<i", target - new_ref)
+            pos_base = addr + i + len(out)
+            inserted = 0
+            k = 0
+            failed = False
+            while k < len(tail_tokens):
+                tt = tail_tokens[k]
+                if len(tt) == 5:
+                    old_ref = addr + sub_end + sum(len(x) for x in tail_tokens[:k]) + 1
+                    target = old_ref + struct.unpack_from("<i", tt, 1)[0]
+                    new_ref = pos_base + len(tail) + 1
+                    tail += tt[:1] + struct.pack("<i", target - new_ref)
+                elif tt == b"A" and remap is not None:
+                    s0, inside_nodes, new_inside = remap
+                    idx = tail_tokens[k + 1][0] - ord("A")
+                    if idx < s0:
+                        tail += b"A" + bytes([ord("A") + idx])
+                    elif idx < s0 + len(inside_nodes):
+                        lit = inside_nodes[idx - s0]
+                        if lit is None:
+                            failed = True
+                            break
+                        # literal copy of a dropped symbolic reference, rebased
+                        kind, lit_target = lit
+                        new_ref = pos_base + len(tail) + 1
+                        tail += bytes([kind]) + struct.pack("<i", lit_target - new_ref)
+                        inserted += 1
+                    else:
+                        if inserted:
+                            failed = True  # would need exact positions of tail nodes
+                            break
+                        new_idx = idx - len(inside_nodes) + new_inside
+                        if not 0 <= new_idx < 26:
+                            failed = True
+                            break
+                        tail += b"A" + bytes([ord("A") + new_idx])
+                    k += 1  # consumed the index letter
                 else:
-                    tail += self.buf[base + t:base + t + n]
-                t += n
+                    tail += tt
+                k += 1
+            if failed:
+                skipped.append(ref_va)
+                i += 5
+                continue
             new = out + tail
             old_len = name_end - i
             self.buf[base + i:base + name_end] = new + b"\0" * (old_len - len(new))
             start_va = addr + start
             prev = rewritten.get(start_va, (name_end - start, name_end - start))
             rewritten[start_va] = (prev[0], (i - start) + len(new))
-            size_delta = 0
-            i += len(new)
-            # continue scanning after the rewritten piece (the padding is NULs)
+            i += len(out)  # keep scanning in the (shifted) tail for further pieces
         # update explicit-length records in __TEXT,__const
         fixed = 0
         if rewritten and ("__TEXT", "__const") in secs:
