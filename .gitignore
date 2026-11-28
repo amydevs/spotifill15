@@ -1,0 +1,12 @@
+# Build output
+/build/
+
+# Patched IPAs and device crash logs (large / third-party binaries; crash logs
+# contain device identifiers)
+/out/
+*.ipa
+*.ips
+
+# Python
+__pycache__/
+*.pyc

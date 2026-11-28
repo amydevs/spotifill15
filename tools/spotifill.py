@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""spotifill: make a decrypted iOS 16+ Spotify IPA installable and launchable on iOS 15.
+
+Usage:
+  spotifill.py IN.ipa -o OUT.ipa [--sdk iPhoneOS15.6.sdk] [--dylib build/libspotifill.dylib]
+               [--min-os 15.0] [--keep-extensions] [--sign [--ldid PATH]] [--dry-run]
+
+For every Mach-O in the app it:
+  * lowers LC_BUILD_VERSION / LC_VERSION_MIN_IPHONEOS minos,
+  * rewrites the chained-fixup import table in place:
+      - imports the target SDK lacks but libspotifill exports -> bound to libspotifill,
+      - imports that moved to another library the binary already loads -> rebound there
+        (e.g. NSMachPort: CoreFoundation on iOS 16, Foundation on iOS 15),
+      - anything else missing -> marked weak (resolves to NULL instead of aborting dyld),
+  * turns strong loads of libraries the SDK lacks into weak loads,
+  * adds an LC_LOAD_DYLIB for @executable_path/Frameworks/libspotifill.dylib if needed.
+Then it bundles the dylib, sets MinimumOSVersion in every Info.plist, drops app
+extensions / the Watch app and repacks the IPA. Signing is optional (--sign uses
+ldid and keeps the app's entitlements); TrollStore and sideloaders re-sign anyway.
+"""
+import argparse
+import os
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from missing_symbols import load_sdk  # noqa: E402
+
+THEOS = os.environ.get("THEOS", os.path.expanduser("~/git/theos"))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+POLYFILL_INSTALL_NAME = "@executable_path/Frameworks/libspotifill.dylib"
+PUBLIC_PREFIXES = ("/usr/lib/", "/System/Library/Frameworks/")
+
+MH_MAGIC_64 = 0xFEEDFACF
+FAT_MAGIC, FAT_MAGIC_64 = 0xCAFEBABE, 0xCAFEBABF
+LC_SEGMENT_64 = 0x19
+LC_LOAD_DYLIB = 0xC
+LC_LOAD_WEAK_DYLIB = 0x80000018
+LC_REEXPORT_DYLIB = 0x8000001F
+LC_LAZY_LOAD_DYLIB = 0x20
+LC_LOAD_UPWARD_DYLIB = 0x80000023
+DYLIB_CMDS = {LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB}
+LC_BUILD_VERSION = 0x32
+LC_VERSION_MIN_IPHONEOS = 0x25
+LC_DYLD_CHAINED_FIXUPS = 0x80000034
+LC_DYLD_INFO, LC_DYLD_INFO_ONLY = 0x22, 0x80000022
+ZEROFILL_TYPES = {0x1, 0xC, 0x12}
+
+
+def encode_version(v):
+    parts = [int(x) for x in v.split(".")] + [0, 0]
+    return (parts[0] << 16) | (parts[1] << 8) | parts[2]
+
+
+def decode_version(n):
+    return f"{n >> 16}.{(n >> 8) & 0xFF}.{n & 0xFF}"
+
+
+class Slice:
+    """A thin 64-bit Mach-O inside a mutable bytearray."""
+
+    def __init__(self, buf, base):
+        self.buf, self.base = buf, base
+        magic, _, _, self.filetype, self.ncmds, self.sizeofcmds, _, _ = struct.unpack_from("<8I", buf, base)
+        if magic != MH_MAGIC_64:
+            raise ValueError("not a 64-bit little-endian Mach-O")
+        self._segs = self.segments()
+
+    def u32(self, off):
+        return struct.unpack_from("<I", self.buf, self.base + off)[0]
+
+    def put_u32(self, off, v):
+        struct.pack_into("<I", self.buf, self.base + off, v)
+
+    def commands(self):
+        off = 32
+        for _ in range(self.ncmds):
+            cmd, size = struct.unpack_from("<II", self.buf, self.base + off)
+            yield off, cmd, size
+            off += size
+
+    def dylibs(self):
+        """[(cmd_offset, cmd, install_name)] in ordinal order (ordinal = index + 1)."""
+        out = []
+        for off, cmd, size in self.commands():
+            if cmd in DYLIB_CMDS:
+                name_off = self.u32(off + 8)
+                raw = bytes(self.buf[self.base + off + name_off:self.base + off + size])
+                out.append((off, cmd, raw.split(b"\0")[0].decode()))
+        return out
+
+    def header_room(self):
+        """Bytes available after the load commands before the first section's data."""
+        first = None
+        for off, cmd, _ in self.commands():
+            if cmd != LC_SEGMENT_64:
+                continue
+            nsects = self.u32(off + 64)
+            for i in range(nsects):
+                s = off + 72 + 80 * i
+                sect_off = self.u32(s + 48)
+                sect_type = self.u32(s + 64) & 0xFF
+                if sect_off and sect_type not in ZEROFILL_TYPES:
+                    first = sect_off if first is None else min(first, sect_off)
+        return (first or 0) - (32 + self.sizeofcmds)
+
+    def add_dylib(self, name, cmd=LC_LOAD_DYLIB):
+        raw = name.encode() + b"\0"
+        size = (24 + len(raw) + 7) & ~7
+        if self.header_room() < size:
+            raise RuntimeError("not enough header padding to add a load command")
+        at = self.base + 32 + self.sizeofcmds
+        if any(self.buf[at:at + size]):
+            raise RuntimeError("header padding is not zero-filled")
+        lc = struct.pack("<6I", cmd, size, 24, 2, 0x10000, 0x10000) + raw
+        self.buf[at:at + size] = lc.ljust(size, b"\0")
+        self.ncmds += 1
+        self.sizeofcmds += size
+        struct.pack_into("<II", self.buf, self.base + 16, self.ncmds, self.sizeofcmds)
+        return len(self.dylibs())  # ordinal of the new library
+
+    def sections(self):
+        """{(segname, sectname): (vmaddr, size, fileoff)}"""
+        out = {}
+        for off, cmd, _ in self.commands():
+            if cmd != LC_SEGMENT_64:
+                continue
+            for i in range(self.u32(off + 64)):
+                s = self.base + off + 72 + 80 * i
+                sect = bytes(self.buf[s:s + 16]).rstrip(b"\0").decode()
+                seg = bytes(self.buf[s + 16:s + 32]).rstrip(b"\0").decode()
+                addr, size = struct.unpack_from("<QQ", self.buf, s + 32)
+                out[(seg, sect)] = (addr, size, struct.unpack_from("<I", self.buf, s + 48)[0])
+        return out
+
+    def segments(self):
+        segs = []
+        for off, cmd, _ in self.commands():
+            if cmd == LC_SEGMENT_64:
+                vm, vs, fo, fs = struct.unpack_from("<QQQQ", self.buf, self.base + off + 24)
+                segs.append((vm, fo, fs))
+        return segs
+
+    def fileoff(self, va):
+        for vm, fo, fs in self._segs:
+            if vm <= va < vm + fs:
+                return self.base + fo + (va - vm)
+        raise KeyError(hex(va))
+
+    def chained_fixups(self):
+        for off, cmd, _ in self.commands():
+            if cmd == LC_DYLD_CHAINED_FIXUPS:
+                return self.u32(off + 8)
+            if cmd in (LC_DYLD_INFO, LC_DYLD_INFO_ONLY):
+                raise NotImplementedError("opcode-based binds (LC_DYLD_INFO) are not supported yet")
+        return None
+
+
+class Imports:
+    """In-place view of a chained-fixups import table."""
+
+    def __init__(self, sl, dataoff):
+        self.sl = sl
+        h = sl.base + dataoff
+        (_, _, imports_off, symbols_off, self.count, self.fmt, sym_fmt) = struct.unpack_from("<7I", sl.buf, h)
+        if sym_fmt != 0:
+            raise NotImplementedError("compressed chained-fixup symbol table")
+        if self.fmt not in (1, 2, 3):
+            raise NotImplementedError(f"chained import format {self.fmt}")
+        self.table = h + imports_off
+        self.symbols = h + symbols_off
+        self.stride = {1: 4, 2: 8, 3: 16}[self.fmt]
+        self.max_ordinal = 0xEF if self.fmt != 3 else 0xFFEF
+
+    def __iter__(self):
+        for i in range(self.count):
+            yield i, *self.get(i)
+
+    def get(self, i):
+        at = self.table + i * self.stride
+        if self.fmt == 3:
+            v = struct.unpack_from("<Q", self.sl.buf, at)[0]
+            ordinal, weak, name_off = v & 0xFFFF, (v >> 16) & 1, v >> 32
+            if ordinal >= 0xFFF0:
+                ordinal -= 0x10000
+        else:
+            v = struct.unpack_from("<I", self.sl.buf, at)[0]
+            ordinal, weak, name_off = v & 0xFF, (v >> 8) & 1, v >> 9
+            if ordinal >= 0xF0:
+                ordinal -= 0x100
+        start = self.symbols + name_off
+        end = self.sl.buf.index(b"\0", start)
+        return ordinal, bool(weak), self.sl.buf[start:end].decode()
+
+    def set(self, i, ordinal=None, weak=None):
+        at = self.table + i * self.stride
+        if self.fmt == 3:
+            v = struct.unpack_from("<Q", self.sl.buf, at)[0]
+            if ordinal is not None:
+                v = (v & ~0xFFFF) | (ordinal & 0xFFFF)
+            if weak is not None:
+                v = (v & ~(1 << 16)) | (int(weak) << 16)
+            struct.pack_into("<Q", self.sl.buf, at, v)
+        else:
+            v = struct.unpack_from("<I", self.sl.buf, at)[0]
+            if ordinal is not None:
+                v = (v & ~0xFF) | (ordinal & 0xFF)
+            if weak is not None:
+                v = (v & ~(1 << 8)) | (int(weak) << 8)
+            struct.pack_into("<I", self.sl.buf, at, v)
+
+
+def patch_slice(sl, sdk_libs, exported, definers, polyfill_exports, min_os, log):
+    stats = {"polyfill": [], "moved": [], "weakened": [], "weak_libs": [], "added_libs": [], "minos": None,
+             "xj": (0, 0, [])}
+
+    for off, cmd, _ in sl.commands():
+        if cmd == LC_BUILD_VERSION and sl.u32(off + 8) in (2, 7):  # iOS, iOS simulator
+            old = sl.u32(off + 12)
+            if old > encode_version(min_os):
+                sl.put_u32(off + 12, encode_version(min_os))
+                stats["minos"] = (decode_version(old), min_os)
+        elif cmd == LC_VERSION_MIN_IPHONEOS:
+            old = sl.u32(off + 8)
+            if old > encode_version(min_os):
+                sl.put_u32(off + 8, encode_version(min_os))
+                stats["minos"] = (decode_version(old), min_os)
+
+    stats["xj"] = rewrite_extended_existentials(sl, log)
+
+    dataoff = sl.chained_fixups()
+    if dataoff is None:
+        return stats
+    imports = Imports(sl, dataoff)
+    dylibs = sl.dylibs()
+    names = [name for _, _, name in dylibs]
+    system = lambda n: not n.startswith("@")
+    polyfill_ordinal = names.index(POLYFILL_INSTALL_NAME) + 1 if POLYFILL_INSTALL_NAME in names else None
+
+    # Libraries this binary loads that the target OS does not have at all.
+    absent = {i + 1 for i, n in enumerate(names) if system(n) and n not in sdk_libs and n != POLYFILL_INSTALL_NAME}
+
+    for i, ordinal, weak, sym in list(imports):
+        if ordinal <= 0 or ordinal > len(names):
+            continue  # self / main executable / flat / weak lookup
+        lib = names[ordinal - 1]
+        if not system(lib) or lib == POLYFILL_INSTALL_NAME:
+            continue
+        if ordinal not in absent and sym in exported(lib):
+            continue
+        if sym in polyfill_exports:
+            if polyfill_ordinal is None:
+                polyfill_ordinal = sl.add_dylib(POLYFILL_INSTALL_NAME)
+                names.append(POLYFILL_INSTALL_NAME)
+                if polyfill_ordinal > imports.max_ordinal:
+                    raise RuntimeError("too many libraries to add libspotifill")
+            imports.set(i, ordinal=polyfill_ordinal, weak=False)
+            stats["polyfill"].append(sym)
+            continue
+        other = next((j + 1 for j, n in enumerate(names)
+                      if system(n) and j + 1 not in absent and n != lib and sym in exported(n)), None)
+        if not other:
+            # Lives in a library this binary doesn't load yet, e.g. Swift Foundation
+            # symbols that iOS 17 merged into Foundation.framework but iOS 15 keeps in
+            # /usr/lib/swift/libswiftFoundation.dylib. Load that library and bind there.
+            cands = sorted(definers.get(sym, ()), key=lambda n: (not n.startswith(PUBLIC_PREFIXES), n))
+            if cands:
+                if len(names) + 1 > imports.max_ordinal:
+                    raise RuntimeError("too many libraries to add " + cands[0])
+                other = sl.add_dylib(cands[0])
+                names.append(cands[0])
+                stats["added_libs"].append(cands[0])
+        if other:
+            imports.set(i, ordinal=other)
+            stats["moved"].append(f"{sym} ({os.path.basename(lib)} -> {os.path.basename(names[other - 1])})")
+            continue
+        if not weak:
+            imports.set(i, weak=True)
+            stats["weakened"].append(f"{sym} ({os.path.basename(lib)})")
+
+    for off, cmd, name in dylibs:
+        if cmd == LC_LOAD_DYLIB and system(name) and name not in sdk_libs:
+            sl.put_u32(off, LC_LOAD_WEAK_DYLIB)
+            stats["weak_libs"].append(name)
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Extended existential type names
+#
+# Swift 5.7 mangles `any P<T>` (and `any ~Copyable`, ...) in type-name strings as
+# `<shape-symbolic-ref> <generalization args> Xj`. The iOS 15 runtime demangler
+# doesn't know `Xj`, so any metadata lookup by such a name (casts, associated
+# types, generic requirements, __swift_instantiateConcreteTypeFromMangledName)
+# yields NULL. libspotifill already represents these types as the plain
+# existential over the same protocols (identical layout), so we rewrite the names
+# the same way: `<proto>_p` / `<proto>_Xl` (class-bound), `+ Xp` for metatypes,
+# `yp`/`yXl` with no protocols. The result is always shorter, so it is written
+# in place, the rest of the name shifted left (symbolic offsets rebased) and the
+# freed bytes NUL-padded. Explicit-length name records ({rel32 name, i32 length},
+# used by __swift_instantiateConcreteTypeFromMangledName) are updated too.
+
+SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE = 0x0A, 0x0B
+
+
+def _token_len(c):
+    return 5 if 1 <= c <= 0x17 else 9 if 0x18 <= c <= 0x1F else 1
+
+
+class _ExtExistentialRewriter:
+    def __init__(self, sl):
+        self.sl, self.buf = sl, sl.buf
+
+    def s32_at(self, va):
+        return struct.unpack_from("<i", self.buf, self.sl.fileoff(va))[0]
+
+    def u32_at(self, va):
+        return struct.unpack_from("<I", self.buf, self.sl.fileoff(va))[0]
+
+    def cstr_at(self, va, limit=256):
+        o = self.sl.fileoff(va)
+        raw = bytes(self.buf[o:o + limit])
+        return raw[:raw.index(b"\0")] if b"\0" in raw else b""
+
+    def shape(self, va, nonunique):
+        """Return (protocol refs [(kind, target)], special_kind, class_bound) or None if not a shape."""
+        v = va + (4 if nonunique else 0)
+        try:
+            flags = self.u32_at(v)
+            if flags & ~0x1FFF or (flags & 0xFF) > 3:
+                return None
+            o = self.sl.fileoff(v + 8)
+            nparams, nreqs = struct.unpack_from("<HH", self.buf, o)
+            if not (1 <= nparams <= 16 and nreqs <= 32):
+                return None
+            if not self.cstr_at(v + 4 + self.s32_at(v + 4)).endswith((b"XP", b"Xp")):
+                return None
+            p = v + 16
+            if flags & 0x200:
+                p += 4
+            if flags & 0x400:
+                p += 4
+            gparams = 0
+            if flags & 0x100:
+                gparams = struct.unpack_from("<H", self.buf, self.sl.fileoff(p))[0]
+                p += 8
+            nbytes = (0 if flags & 0x800 else nparams) + (gparams if flags & 0x100 and not flags & 0x1000 else 0)
+            p += (nbytes + 3) & ~3
+            self_name = b"qd__" if flags & 0x100 else b"x"
+            protos, class_bound = [], (flags & 0xFF) == 1
+            for i in range(nreqs):
+                r = p + 12 * i
+                kind = self.u32_at(r) & 0x1F
+                if self.cstr_at(r + 4 + self.s32_at(r + 4)) != self_name:
+                    continue
+                if kind == 0:  # protocol
+                    raw = self.s32_at(r + 8)
+                    if raw & 2:
+                        return None  # ObjC protocol: not handled
+                    protos.append((0x02 if raw & 1 else 0x01, r + 8 + (raw & ~3)))
+                elif kind in (2, 0x1F):  # base class / layout(class)
+                    class_bound = True
+            return protos, flags & 0xFF, class_bound
+        except (KeyError, ValueError, struct.error):
+            return None
+
+    def run(self, log):
+        secs = self.sl.sections()
+        if ("__TEXT", "__swift5_typeref") not in secs:
+            return 0, 0, []
+        addr, size, _ = secs[("__TEXT", "__swift5_typeref")]
+        base = self.sl.fileoff(addr)
+        rewritten = {}  # name start va -> (old_len, new_len)
+        skipped = []
+        i, start = 0, 0
+        while i < size:
+            c = self.buf[base + i]
+            if c == 0:
+                i += 1
+                start = i
+                continue
+            if c not in (SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE):
+                i += _token_len(c)
+                continue
+            ref_va = addr + i
+            shape_va = ref_va + 1 + self.s32_at(ref_va + 1)
+            info = self.shape(shape_va, c == SYMREF_SHAPE_NONUNIQUE)
+            if info is None:
+                i += 1  # not a real reference (binary data in the section)
+                continue
+            # find the matching Xj; give up on nested extended existentials
+            j, nested = i + 5, False
+            while j + 1 < size and not (self.buf[base + j] == 0x58 and self.buf[base + j + 1] == 0x6A):
+                cj = self.buf[base + j]
+                if cj == 0:
+                    break
+                nested |= cj in (SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE)
+                j += _token_len(cj)
+            if j + 1 >= size or self.buf[base + j] != 0x58 or nested:
+                skipped.append(ref_va)
+                i += 5
+                continue
+            sub_end = j + 2  # offset just past "Xj"
+            protos, special, class_bound = info
+            # name extent (token-aware) for the length bookkeeping
+            k = sub_end
+            while self.buf[base + k] != 0:
+                k += _token_len(self.buf[base + k])
+            name_end = k
+            # build the replacement with offsets relative to its final position
+            out = bytearray()
+            for n, (kind, target) in enumerate(protos):
+                pos = addr + i + len(out)
+                out += bytes([kind]) + struct.pack("<i", target - (pos + 1))
+                if n == 0:
+                    out += b"_"
+            if not protos:
+                out += b"y"
+            out += b"Xl" if class_bound else b"p"
+            if special == 2:
+                out += b"Xp"
+            if len(out) > sub_end - i:
+                skipped.append(ref_va)
+                i += 5
+                continue
+            # shift the tail, rebasing its symbolic references
+            tail = bytearray()
+            t = sub_end
+            while t < name_end:
+                ct = self.buf[base + t]
+                n = _token_len(ct)
+                if n == 5:
+                    old_ref = addr + t + 1
+                    target = old_ref + struct.unpack_from("<i", self.buf, base + t + 1)[0]
+                    new_ref = addr + i + len(out) + len(tail) + 1
+                    tail += bytes([ct]) + struct.pack("<i", target - new_ref)
+                else:
+                    tail += self.buf[base + t:base + t + n]
+                t += n
+            new = out + tail
+            old_len = name_end - i
+            self.buf[base + i:base + name_end] = new + b"\0" * (old_len - len(new))
+            start_va = addr + start
+            prev = rewritten.get(start_va, (name_end - start, name_end - start))
+            rewritten[start_va] = (prev[0], (i - start) + len(new))
+            size_delta = 0
+            i += len(new)
+            # continue scanning after the rewritten piece (the padding is NULs)
+        # update explicit-length records in __TEXT,__const
+        fixed = 0
+        if rewritten and ("__TEXT", "__const") in secs:
+            caddr, csize, _ = secs[("__TEXT", "__const")]
+            cbase = self.sl.fileoff(caddr)
+            words = memoryview(self.buf)[cbase:cbase + csize - csize % 4].cast("i")
+            for w in range(0, len(words) - 1):
+                target = caddr + 4 * w + words[w]
+                hit = rewritten.get(target)
+                if hit and words[w + 1] == hit[0]:
+                    words[w + 1] = hit[1]
+                    fixed += 1
+            words.release()
+        return len(rewritten), fixed, skipped
+
+
+def rewrite_extended_existentials(sl, log=print):
+    return _ExtExistentialRewriter(sl).run(log)
+
+
+def macho_slices(buf):
+    magic = struct.unpack_from(">I", buf, 0)[0]
+    if magic in (FAT_MAGIC, FAT_MAGIC_64):
+        n = struct.unpack_from(">I", buf, 4)[0]
+        for k in range(n):
+            if magic == FAT_MAGIC:
+                cputype, _, offset, _, _ = struct.unpack_from(">5I", buf, 8 + 20 * k)
+            else:
+                cputype, _, offset, _, _, _ = struct.unpack_from(">IIQQII", buf, 8 + 32 * k)
+            if cputype == 0x0100000C:  # arm64
+                yield Slice(buf, offset)
+    elif struct.unpack_from("<I", buf, 0)[0] == MH_MAGIC_64:
+        yield Slice(buf, 0)
+
+
+def is_macho(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    return len(head) == 4 and (struct.unpack("<I", head)[0] == MH_MAGIC_64 or
+                               struct.unpack(">I", head)[0] in (FAT_MAGIC, FAT_MAGIC_64))
+
+
+def polyfill_symbols(dylib):
+    out = subprocess.run(["llvm-nm", "-gU", "--defined-only", dylib], capture_output=True, text=True, check=True)
+    return {line.split()[-1] for line in out.stdout.splitlines() if line.strip()}
+
+
+def safe_extract(zf, dest):
+    modes = {}
+    for info in zf.infolist():
+        target = os.path.realpath(os.path.join(dest, info.filename))
+        if not target.startswith(os.path.realpath(dest) + os.sep):
+            raise RuntimeError(f"refusing to extract {info.filename!r} outside the work dir")
+        modes[target] = info.external_attr >> 16
+    zf.extractall(dest)
+    for path, mode in modes.items():
+        if mode and os.path.isfile(path):
+            os.chmod(path, mode & 0o7777)
+
+
+def repack(src_dir, out_path):
+    tmp = out_path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for root, dirs, files in os.walk(src_dir):
+            dirs.sort()
+            for fn in sorted(files):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, src_dir)
+                info = zipfile.ZipInfo.from_file(full, rel)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(full, "rb") as f:
+                    zf.writestr(info, f.read())
+    os.replace(tmp, out_path)
+
+
+def set_min_os(plist_path, min_os):
+    with open(plist_path, "rb") as f:
+        raw = f.read()
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+    data = plistlib.loads(raw)
+    old = data.get("MinimumOSVersion")
+    if old and encode_version(old) > encode_version(min_os):
+        data["MinimumOSVersion"] = min_os
+        with open(plist_path, "wb") as f:
+            plistlib.dump(data, f, fmt=fmt)
+        return old
+    return None
+
+
+def find_ldid(explicit):
+    for cand in (explicit, os.path.join(THEOS, "toolchain/linux/iphone/bin/ldid"), shutil.which("ldid")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("ipa")
+    ap.add_argument("-o", "--output", required=True)
+    ap.add_argument("--sdk", default=os.path.join(THEOS, "sdks/iPhoneOS15.6.sdk"))
+    ap.add_argument("--dylib", default=os.path.join(REPO, "build/libspotifill.dylib"))
+    ap.add_argument("--min-os", default="15.0")
+    ap.add_argument("--keep-extensions", action="store_true")
+    ap.add_argument("--sign", action="store_true", help="re-sign patched binaries with ldid")
+    ap.add_argument("--ldid", help="ldid binary to use with --sign")
+    ap.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
+    args = ap.parse_args()
+
+    if not os.path.isfile(args.dylib):
+        sys.exit(f"{args.dylib} not found; run `make` first")
+    ldid = find_ldid(args.ldid) if args.sign else None
+    if args.sign and not args.dry_run and not ldid:
+        sys.exit("ldid not found (pass --ldid PATH, or drop --sign)")
+
+    print(f"loading SDK symbols from {args.sdk} ...")
+    sdk_libs, exported = load_sdk(args.sdk)
+    definers = {}  # symbol -> libraries that define it directly
+    for lib, syms in sdk_libs.items():
+        for sym in syms:
+            definers.setdefault(sym, []).append(lib)
+    poly = polyfill_symbols(args.dylib)
+    print(f"  {len(sdk_libs)} libraries; libspotifill exports {len(poly)} symbols")
+
+    with tempfile.TemporaryDirectory(prefix="spotifill-") as work:
+        with zipfile.ZipFile(args.ipa) as zf:
+            safe_extract(zf, work)
+        payload = os.path.join(work, "Payload")
+        apps = [d for d in os.listdir(payload) if d.endswith(".app")]
+        if len(apps) != 1:
+            sys.exit(f"expected one .app in Payload, found {apps}")
+        app = os.path.join(payload, apps[0])
+        with open(os.path.join(app, "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        main_exe = os.path.join(app, info["CFBundleExecutable"])
+        print(f"app: {info.get('CFBundleIdentifier')} {info.get('CFBundleShortVersionString')} "
+              f"(MinimumOSVersion {info.get('MinimumOSVersion')})")
+
+        if not args.keep_extensions:
+            for sub in ("PlugIns", "Extensions", "Watch"):
+                path = os.path.join(app, sub)
+                if os.path.isdir(path):
+                    print(f"removing {sub}/: {', '.join(sorted(os.listdir(path)))}")
+                    shutil.rmtree(path)
+
+        entitlements = None
+        if ldid:
+            ent = subprocess.run([ldid, "-e", main_exe], capture_output=True).stdout
+            if ent.strip():
+                entitlements = os.path.join(work, "entitlements.plist")
+                with open(entitlements, "wb") as f:
+                    f.write(ent)
+
+        machos = sorted(os.path.join(r, fn) for r, _, fs in os.walk(app) for fn in fs
+                        if is_macho(os.path.join(r, fn)))
+        total_weakened = 0
+        for path in machos:
+            with open(path, "rb") as f:
+                buf = bytearray(f.read())
+            rel = os.path.relpath(path, app)
+            for sl in macho_slices(buf):
+                st = patch_slice(sl, sdk_libs, exported, definers, poly, args.min_os, print)
+                print(f"\n[{rel}]")
+                if st["minos"]:
+                    print(f"  minos {st['minos'][0]} -> {st['minos'][1]}")
+                if st["polyfill"]:
+                    print(f"  {len(st['polyfill'])} imports -> libspotifill")
+                names_rw, records, xj_skipped = st["xj"]
+                if names_rw or xj_skipped:
+                    print(f"  rewrote {names_rw} extended-existential type names ({records} length records)"
+                          + (f"; {len(xj_skipped)} left as-is" if xj_skipped else ""))
+                for lib in st["added_libs"]:
+                    print(f"  added load of {lib}")
+                moved = {}
+                for m in st["moved"]:
+                    route = m[m.index("(") + 1:-1]
+                    moved[route] = moved.get(route, 0) + 1
+                for route, n in sorted(moved.items(), key=lambda kv: -kv[1]):
+                    print(f"  rebound {n} imports {route}")
+                for lib in st["weak_libs"]:
+                    print(f"  weak-linked {lib}")
+                for w in st["weakened"]:
+                    print(f"  WEAKENED (no polyfill; NULL at runtime) {w}")
+                total_weakened += len(st["weakened"])
+            if not args.dry_run:
+                with open(path, "wb") as f:
+                    f.write(buf)
+
+        for root, _, files in os.walk(app):
+            if "Info.plist" in files:
+                p = os.path.join(root, "Info.plist")
+                if not args.dry_run:
+                    old = set_min_os(p, args.min_os)
+                    if old:
+                        print(f"MinimumOSVersion {old} -> {args.min_os} in {os.path.relpath(p, app)}")
+
+        if args.dry_run:
+            print(f"\ndry run: {total_weakened} imports would be weakened without a polyfill")
+            return
+
+        fw = os.path.join(app, "Frameworks")
+        os.makedirs(fw, exist_ok=True)
+        shutil.copy2(args.dylib, os.path.join(fw, "libspotifill.dylib"))
+
+        if ldid:
+            # Inner code first, main executable last with the app's entitlements.
+            targets = [p for p in machos if p != main_exe] + [os.path.join(fw, "libspotifill.dylib")]
+            for p in targets:
+                subprocess.run([ldid, "-S", p], check=True)
+            subprocess.run([ldid, f"-S{entitlements}" if entitlements else "-S", main_exe], check=True)
+            print(f"\nsigned {len(targets) + 1} binaries with {ldid}"
+                  + (" (app entitlements preserved)" if entitlements else ""))
+
+        repack(work, args.output)
+        print(f"wrote {args.output}")
+        if total_weakened:
+            print(f"note: {total_weakened} imports had no polyfill and were weakened; "
+                  "code that uses them will crash if reached")
+
+
+if __name__ == "__main__":
+    main()
