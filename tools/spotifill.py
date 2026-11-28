@@ -771,6 +771,8 @@ def main():
     ap.add_argument("--sign", action="store_true", help="re-sign patched binaries with ldid")
     ap.add_argument("--ldid", help="ldid binary to use with --sign")
     ap.add_argument("--dry-run", action="store_true", help="report what would change, write nothing")
+    ap.add_argument("--file-sharing", action="store_true",
+                    help="expose the app's Documents folder in the Files app (to read spotifill.log)")
     ap.add_argument("--no-constrained-casts", action="store_true",
                     help="treat `any P<X>` as plain `any P` everywhere (no lookup/cast overrides); "
                          "casts to constrained existentials then ignore X")
@@ -870,6 +872,18 @@ def main():
         if args.dry_run:
             print(f"\ndry run: {total_weakened} imports would be weakened without a polyfill")
             return
+
+        if args.file_sharing:
+            plist_path = os.path.join(app, "Info.plist")
+            with open(plist_path, "rb") as f:
+                raw = f.read()
+            fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+            data = plistlib.loads(raw)
+            data["UIFileSharingEnabled"] = True
+            data["LSSupportsOpeningDocumentsInPlace"] = True
+            with open(plist_path, "wb") as f:
+                plistlib.dump(data, f, fmt=fmt)
+            print("enabled file sharing (Files app -> On My iPhone -> Spotify)")
 
         fw = os.path.join(app, "Frameworks")
         os.makedirs(fw, exist_ok=True)
