@@ -1,5 +1,5 @@
 // Minimal crash logger: records fatal signals and Objective-C exceptions in
-// Documents/spotifill.log (see spotifill_log in swift_existential.c), because iOS
+// Documents/spotifill.log, because iOS
 // stops writing crash reports for an app after a number of crashes per day.
 //
 // Signal handlers run on their own stack, log the faulting context and a
@@ -8,6 +8,9 @@
 
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <fcntl.h>
+#import <stdarg.h>
+#import <unistd.h>
 #import <execinfo.h>
 #import <objc/objc-exception.h>
 #import <signal.h>
@@ -15,7 +18,28 @@
 #import <mach-o/dyld.h>
 #import <mach-o/getsect.h>
 
-void spotifill_log(const char *fmt, ...);
+// Append-only, fsync'd log in the app's Documents folder (cleared at each launch).
+static int gLogFd = -2;
+
+static void spotifill_log(const char *fmt, ...) {
+    if (gLogFd == -2) {
+        char path[1024];
+        const char *home = getenv("HOME");
+        snprintf(path, sizeof path, "%s/Documents/spotifill.log", home ? home : "/tmp");
+        gLogFd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    }
+    if (gLogFd < 0) return;
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof line - 2) n = sizeof line - 2;
+    line[n++] = '\n';
+    write(gLogFd, line, (size_t)n);
+    fsync(gLogFd);
+}
 
 static const int kSignals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
 static struct sigaction gPrevious[sizeof kSignals / sizeof *kSignals];

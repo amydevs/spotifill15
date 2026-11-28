@@ -71,8 +71,8 @@ runs after every link and fails the build if an intended export is missing.
 ## Debugging on device
 
 iOS stops writing crash reports for an app after a number of crashes per day. libspotifill
-writes `Documents/spotifill.log` instead (cleared at each launch): constrained-existential
-lookups and casts, and any crash with its message and backtrace. Build with `--file-sharing`
+writes `Documents/spotifill.log` instead (cleared at each launch): any crash with its message
+and backtrace, and Objective-C exceptions. Build with `--file-sharing`
 and open it from Files → On My iPhone → Spotify. `tools/crash_lookup.py` explains
 jump-to-NULL crashes from `.ips` reports.
 

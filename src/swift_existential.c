@@ -285,46 +285,6 @@ EXPORT const void *swift_getExtendedExistentialTypeMetadata(const void *nonUniqu
 typedef struct { const char *data; uintptr_t length; } TypeNamePair;
 extern TypeNamePair swift_getTypeName(const void *type, bool qualified);
 
-static const char *type_name(const void *type, char *buf, size_t size) {
-    if (!type) return "(null)";
-    TypeNamePair n = swift_getTypeName(type, true);
-    snprintf(buf, size, "%.*s", (int)n.length, n.data);
-    return buf;
-}
-
-// Append-only log in the app's Documents folder (visible in the Files app when the
-// patcher enables file sharing). Every line is fsync'd so it survives a crash.
-#include <fcntl.h>
-#include <stdarg.h>
-#include <unistd.h>
-
-static int gLogFd = -2;
-static unsigned gLogLines;
-
-__attribute__((visibility("hidden"))) void spotifill_log(const char *fmt, ...);
-#define slog spotifill_log
-
-void spotifill_log(const char *fmt, ...) {
-    if (gLogFd == -2) {
-        char path[1024];
-        const char *home = getenv("HOME");
-        snprintf(path, sizeof path, "%s/Documents/spotifill.log", home ? home : "/tmp");
-        gLogFd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    }
-    if (gLogFd < 0 || gLogLines > 2000) return;
-    char line[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof line - 1, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n > (int)sizeof line - 2) n = sizeof line - 2;
-    line[n++] = '\n';
-    write(gLogFd, line, (size_t)n);
-    fsync(gLogFd);
-    gLogLines++;
-}
-
 // --- Mangled-name lookup override -------------------------------------------
 
 static by_name_fn real_by_name(void) {
@@ -363,12 +323,6 @@ static const void *resolve_extended_name(const char *name, size_t len, const voi
     }
     const void *meta = haveArgs ? constrained_metadata(shape, nonUnique, numArgs, args)
                                 : plain_metadata(&info);
-    {
-        char a[200], b[200];
-        slog("lookup %p len=%zu: args=%u resolved=%d arg0=%s sameTypeReqs=%zu -> %s %p%s", name, len, numArgs,
-             haveArgs, type_name(args[0], a, sizeof a), info.numSameType, type_name(meta, b, sizeof b), meta,
-             optional ? " (Optional)" : "");
-    }
     if (optional) meta = optional_metadata_accessor(0, meta).value;
     return meta;
 }
@@ -496,81 +450,26 @@ static const void *assoc_type_requirement(const void *proto, const char *name, s
     return NULL;
 }
 
-// Crash-report annotation (shows up under "Application Specific Information" for
-// libspotifill.dylib), recording the last cast we rejected.
-typedef struct {
-    uint64_t version, message, signature_string, backtrace, message2, thread, dialog_mode, abort_cause;
-} CrashReporterAnnotations;
-__attribute__((section("__DATA,__crash_info"), used))
-static CrashReporterAnnotations gCRAnnotations = {5, 0, 0, 0, 0, 0, 0, 0};
-static char gLastRejection[512];
-
 static bool same_type_name(const void *a, const void *b) {
     if (!a || !b) return false;
     TypeNamePair x = swift_getTypeName(a, true), y = swift_getTypeName(b, true);
     return x.length == y.length && memcmp(x.data, y.data, x.length) == 0;
 }
 
-static void note_rejection(const Constrained *c, const void *type, const SameTypeReq *st, const void *actual) {
-    char a[160], b[160], d[160];
-    snprintf(gLastRejection, sizeof gLastRejection,
-             "spotifill: rejected cast of %s to constrained existential: %.*s is %s, expected %s",
-             type_name(type, d, sizeof d), st ? (int)st->assocNameLen : 1, st ? st->assocName : "?",
-             type_name(actual, a, sizeof a), st ? type_name(c->args[st->argIndex], b, sizeof b) : "?");
-    gCRAnnotations.message = (uint64_t)(uintptr_t)gLastRejection;
-    os_log(OS_LOG_DEFAULT, "%{public}s", gLastRejection);
-}
-
-// Why a constrained cast was refused (for diagnostics).
-typedef struct {
-    unsigned code;  // 1 no conformance, 2 associated type mismatch
-    const void *wt, *actual, *expected, *assocReq;
-} CastCheck;
-
 // True if `type` satisfies every `T_i == Self.Assoc` requirement of `c`.
-static bool satisfies_same_type(const Constrained *c, const void *type, CastCheck *why) {
+static bool satisfies_same_type(const Constrained *c, const void *type) {
     for (size_t i = 0; i < c->info.numSameType; i++) {
         const SameTypeReq *st = &c->info.sameType[i];
         if (st->argIndex >= c->numArgs) continue;
         const void *wt = swift_conformsToProtocol(type, st->protocol);
-        if (!wt) {
-            *why = (CastCheck){1, NULL, NULL, c->args[st->argIndex], NULL};
-            note_rejection(c, type, st, NULL);
-            return false;
-        }
+        if (!wt) return false;
         const void *reqBase;
         const void *assoc = assoc_type_requirement(st->protocol, st->assocName, st->assocNameLen, &reqBase);
         if (!assoc) continue;  // can't check this one; don't reject on it
         const void *actual = swift_getAssociatedTypeWitness(0, wt, type, reqBase, assoc).value;
-        if (actual != c->args[st->argIndex] && !same_type_name(actual, c->args[st->argIndex])) {
-            *why = (CastCheck){2, wt, actual, c->args[st->argIndex], assoc};
-            note_rejection(c, type, st, actual);
-            return false;
-        }
+        if (actual != c->args[st->argIndex] && !same_type_name(actual, c->args[st->argIndex])) return false;
     }
     return true;
-}
-
-// Put the diagnosis on the clipboard (crash reports may be throttled or not
-// show third-party annotations), so it can simply be pasted.
-#include <objc/message.h>
-#include <objc/runtime.h>
-
-static void report_cast_failure(unsigned code, const void *dyn, const void *actual, const void *expected,
-                                const void *srcType, const void *plain, const void *wt, const void *req) {
-    static char text[1024];
-    char a[200], b[200], c[200], d[200], e[200];
-    Dl_info info;
-    const void *base = dladdr((const void *)report_cast_failure, &info) ? info.dli_fbase : NULL;
-    snprintf(text, sizeof text,
-             "spotifill: refused constrained cast, code=%u (1=no conformance 2=assoc mismatch 3=runtime refused)\n"
-             "source=%s\ndynamic=%s\nassoc found=%s\nexpected=%s\nplain=%s\n"
-             "ptrs dyn=%p actual=%p expected=%p plain=%p wt=%p req=%p spotifill=%p",
-             code, type_name(srcType, a, sizeof a), type_name(dyn, b, sizeof b), type_name(actual, c, sizeof c),
-             type_name(expected, d, sizeof d), type_name(plain, e, sizeof e), dyn, actual, expected, plain, wt,
-             req, base);
-    os_log(OS_LOG_DEFAULT, "%{public}s", text);
-    slog("%s", text);
 }
 
 extern const void *swift_getObjectType(const void *object);
@@ -600,8 +499,6 @@ static const void *dynamic_type(void *src, const void *srcType) {
     return swift_getDynamicType(src, srcType, false);
 }
 
-static char gLastDecision[512];
-
 EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const void *targetType, size_t flags) {
     static cast_fn real;
     if (!real) real = (cast_fn)real_symbol("swift_dynamicCast", (void *)swift_dynamicCast);
@@ -610,17 +507,14 @@ EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const 
     Constrained *c = find_by_metadata(targetType);
     os_unfair_lock_unlock(&gLock);
     if (!c) return real(dest, src, srcType, targetType, flags);
-    slog("cast to constrained %p (flags %zu)", targetType, flags);
 
     // Decide on the associated-type constraint ourselves, then let the old runtime
     // do the plain protocol cast against the original metadata (same layout) so it
     // never sees our copy.
     const void *dyn = dynamic_type(src, srcType);
-    CastCheck why = {0};
-    if (dyn && !satisfies_same_type(c, dyn, &why)) {
-        report_cast_failure(why.code, dyn, why.actual, why.expected, srcType, c->plain, why.wt, why.assocReq);
+    if (dyn && !satisfies_same_type(c, dyn)) {
         if (flags & kCastUnconditional) {
-            fprintf(stderr, "%s\n", gLastRejection);
+            fprintf(stderr, "spotifill: unconditional cast to a constrained existential failed\n");
             abort();
         }
         if (flags & kCastDestroyOnFailure) {
@@ -629,17 +523,5 @@ EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const 
         }
         return false;
     }
-    bool ok = real(dest, src, srcType, c->plain, flags);
-    {
-        char a[200], b[200];
-        slog("cast %s (dynamic %s) to constrained %p: check passed, runtime %s", type_name(srcType, a, sizeof a),
-             type_name(dyn, b, sizeof b), targetType, ok ? "ok" : "REFUSED");
-    }
-    if (!ok) report_cast_failure(3, dyn, NULL, c->args[0], srcType, c->plain, NULL, targetType);
-    char a[160], b[160];
-    snprintf(gLastDecision, sizeof gLastDecision, "spotifill: last constrained cast: %s (dynamic %s) -> %s",
-             type_name(srcType, a, sizeof a), type_name(dyn, b, sizeof b), ok ? "ok" : "FAILED in runtime");
-    gCRAnnotations.message = (uint64_t)(uintptr_t)gLastDecision;
-    os_log(OS_LOG_DEFAULT, "%{public}s", gLastDecision);
-    return ok;
+    return real(dest, src, srcType, c->plain, flags);
 }
