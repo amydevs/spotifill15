@@ -168,6 +168,58 @@ class Slice:
         return None
 
 
+def bound_slot(sl, symbol):
+    """Address of the first pointer the chained fixups bind to `symbol`, or None.
+    Supports DYLD_CHAINED_PTR_64 / _64_OFFSET (bind bit 63, ordinal in the low 24
+    bits, next delta in bits 51..62 in 4-byte strides)."""
+    dataoff = sl.chained_fixups()
+    if dataoff is None:
+        return None
+    imports = Imports(sl, dataoff)
+    wanted = {i for i, _, _, name in imports if name == symbol}
+    if not wanted:
+        return None
+    h = sl.base + dataoff
+    starts = h + struct.unpack_from("<I", sl.buf, h + 4)[0]
+    seg_count = struct.unpack_from("<I", sl.buf, starts)[0]
+    text_vm = next(vm for vm, fo, fs in sl._segs if fo == 0 and fs > 0)
+    for k in range(seg_count):
+        seg_off = struct.unpack_from("<I", sl.buf, starts + 4 + 4 * k)[0]
+        if not seg_off:
+            continue
+        si = starts + seg_off
+        _, page_size, fmt, segment_offset, _, page_count = struct.unpack_from("<IHHQIH", sl.buf, si)
+        if fmt not in (2, 6):
+            continue
+        for page in range(page_count):
+            first = struct.unpack_from("<H", sl.buf, si + 22 + 2 * page)[0]
+            if first == 0xFFFF:
+                continue
+            va = text_vm + segment_offset + page * page_size + first
+            while True:
+                raw = struct.unpack_from("<Q", sl.buf, sl.fileoff(va))[0]
+                if raw >> 63 and (raw & 0xFFFFFF) in wanted:
+                    return va
+                nxt = (raw >> 51) & 0xFFF
+                if not nxt:
+                    break
+                va += 4 * nxt
+    return None
+
+
+def _arm64_adrp(rd, pc, target):
+    imm = (target >> 12) - (pc >> 12)
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
+
+
+def _arm64_add_lo12(rd, rn, target):
+    return 0x91000000 | ((target & 0xFFF) << 10) | (rn << 5) | rd
+
+
+def _arm64_ldr_lo12(rt, rn, target):
+    return 0xF9400000 | (((target & 0xFFF) >> 3) << 10) | (rn << 5) | rt
+
+
 class Imports:
     """In-place view of a chained-fixups import table."""
 
@@ -426,6 +478,44 @@ class _ExtExistentialRewriter:
             return None
 
     keep_constrained = True
+    STUB_AREA = 0x1800  # bytes below the first section reserved for accessor stubs
+    STUB_SIZE = 24
+
+    def accessor_stub(self, shape_va, nonunique):
+        """Emit (once per shape) a stub in the header padding:
+            adrp x0, shape ; add x0, x0, :lo12:shape ; mov x1, #0
+            adrp x16, slot ; ldr x16, [x16, :lo12:slot] ; br x16
+        tail-calling swift_getExtendedExistentialTypeMetadata (bound to
+        libspotifill), which returns the plain existential for NULL args."""
+        if self.ext_slot is None:
+            return None
+        if shape_va in self.stubs:
+            return self.stubs[shape_va]
+        if (len(self.stubs) + 1) * self.STUB_SIZE > self.STUB_AREA - 0x800:
+            return None
+        text_vm = next(vm for vm, fo, fs in self.sl._segs if fo == 0 and fs > 0)
+        header_end = 32 + self.sl.sizeofcmds
+        first = header_end + self.sl.header_room()
+        area = (first - self.STUB_AREA) & ~15
+        if area < header_end + 0x1000:
+            return None
+        off = area + len(self.stubs) * self.STUB_SIZE
+        pc = text_vm + off
+        shape = shape_va if nonunique else shape_va - 4  # the entry point skips the UniqueCache word
+        code = [
+            _arm64_adrp(0, pc, shape),
+            _arm64_add_lo12(0, 0, shape),
+            0xD2800001,  # mov x1, #0
+            _arm64_adrp(16, pc + 12, self.ext_slot),
+            _arm64_ldr_lo12(16, 16, self.ext_slot),
+            0xD61F0200,  # br x16
+        ]
+        o = self.sl.base + off
+        if any(self.buf[o:o + self.STUB_SIZE]):
+            return None
+        self.buf[o:o + self.STUB_SIZE] = struct.pack("<6I", *code)
+        self.stubs[shape_va] = pc
+        return pc
 
     def whole_name_records(self, secs, addr, size, base):
         """Names `<shape> <args> Xj [Sg]` referenced by explicit-length records.
@@ -468,6 +558,9 @@ class _ExtExistentialRewriter:
         base = self.sl.fileoff(addr)
         keep = self.whole_name_records(secs, addr, size, base)
         self.kept = len(keep)
+        self.ext_slot = bound_slot(self.sl, "_swift_getExtendedExistentialTypeMetadata")
+        self.stubs = {}
+        self.via_stub = 0
         self.originals = {}  # name va -> original tokens (bytes, or (kind, absolute target))
         rewritten = {}  # name start va -> (old_len, new_len)
         skipped = []
@@ -535,9 +628,18 @@ class _ExtExistentialRewriter:
             if special == 2:
                 out += b"Xp"
             if len(out) > sub_end - i:
-                skipped.append(ref_va)
-                i += 5
-                continue
+                # Doesn't fit: use an accessor-function symbolic reference (0x09) to
+                # a stub returning the plain existential's metadata, if nothing later
+                # in the name refers back into this piece.
+                stub = self.accessor_stub(shape_va, c == SYMREF_SHAPE_NONUNIQUE)
+                tail_refs = any(tt == b"A" for tt in _name_tokens(self.buf, base + sub_end, base + name_end))
+                if stub is None or tail_refs:
+                    skipped.append(ref_va)
+                    i += 5
+                    continue
+                out = bytearray(b"\x09") + struct.pack("<i", stub - (addr + i + 1))
+                protos = []  # the stub replaces the protocol references
+                self.via_stub += 1
             # Substitution references (`AA`, `AB`, ...) in the tail index nodes by
             # position, so removing the generalization args and adding protocol refs
             # renumbers them. Refs to nodes after the piece shift by
@@ -645,7 +747,7 @@ def write_originals_blob(sl, originals):
     copies_size = sum(sum(len(t) if isinstance(t, bytes) else 5 for t in toks) + 1 for _, toks in entries)
     size = (16 + 12 * len(entries) + copies_size + 7) & ~7
     start = (first - size) & ~7
-    if start < header_end + 0x1000:
+    if start < header_end + 0x1000 or start < first - _ExtExistentialRewriter.STUB_AREA + 0x800:
         raise RuntimeError("not enough header padding for the extended-existential table")
     blob_va = text_vm + start
     out = bytearray(ORIGINALS_MAGIC + struct.pack("<II", len(entries), 0))
@@ -678,6 +780,8 @@ def rewrite_extended_existentials(sl, log=print):
     rw = _ExtExistentialRewriter(sl)
     names, records, skipped = rw.run(log)
     saved = write_originals_blob(sl, getattr(rw, "originals", {}))
+    if getattr(rw, "via_stub", 0):
+        log(f"  {rw.via_stub} extended-existential names resolved through accessor stubs")
     return names, records, skipped, saved
 
 
