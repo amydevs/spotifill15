@@ -75,12 +75,15 @@ The app needs iOS 15.6 – 15.8 on an arm64 device.
 | 9.1.98         | Patches cleanly; not yet tested on device. Adds `RiveRuntime`, the generic `Clock` API, more of the iOS 16 `Locale` API and Regex `wholeMatch` |
 | 9.1.82         | Tested on device                                                                                                                               |
 | 9.1.60, 9.1.58 | Tested on device                                                                                                                               |
-| 9.0.58         | Tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply                           |
+| 9.0.58         | Tested on device; **recommended for older devices** (see below). Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply |
 
 All of these require iOS 16.1 unpatched. The patched IPA targets **iOS 15** (`MinimumOSVersion`
 15.0); it has been run on an iPod touch (7th generation) with **iOS 15.8.8**. Missing APIs are
 checked against the iOS 15.6 SDK, so iOS 15.6 – 15.8 is what's covered; earlier iOS 15 releases
 may lack APIs the check assumes are present. arm64 only; the IPA must be decrypted.
+
+For older devices such as the iPod touch (7th generation), **9.0.58** is the recommended
+version: newer builds have song playback performance issues on them.
 
 Other Spotify versions built for iOS 16 will likely need new stand-ins: run
 `spotifill.py --dry-run` and look at what it reports as weakened.
