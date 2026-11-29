@@ -1,7 +1,8 @@
 # spotifill
 
-Patch a decrypted Spotify IPA built for iOS 16.1+ so it installs and launches on iOS 15.
-No jailbreak tweak: everything happens offline to the IPA.
+Patch a decrypted Spotify 9.0.58 – 9.1.98 IPA (built for iOS 16.1+) so it installs and launches
+on iOS 15.6 – 15.8. No jailbreak tweak: everything happens offline to the IPA. See
+[Supported versions](#supported-versions) for which versions have been tested on device.
 
 ```sh
 make                                   # builds build/libspotifill.dylib
@@ -23,9 +24,9 @@ with ldid instead, keeping the app's entitlements. Paths default to `$THEOS` (`~
 | Spotify | Status |
 |---|---|
 | 9.1.98 | Patches cleanly; not yet tested on device. Adds `RiveRuntime`, the generic `Clock` API, more of the iOS 16 `Locale` API and Regex `wholeMatch` |
-| 9.1.82 | Confirmed working on device (launch, playlists, playback) |
-| 9.1.60, 9.1.58 | Patches cleanly; not yet tested on device |
-| 9.0.58 | Patches cleanly; not yet tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply |
+| 9.1.82 | Tested on device |
+| 9.1.60, 9.1.58 | Tested on device |
+| 9.0.58 | Tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply |
 
 All of these require iOS 16.1 unpatched. The patched IPA targets **iOS 15** (`MinimumOSVersion`
 15.0); it has been run on an iPod touch (7th generation) with **iOS 15.8.8**. Missing APIs are
