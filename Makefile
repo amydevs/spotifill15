@@ -14,14 +14,15 @@ SWIFTFLAGS := -target $(TARGET) -sdk $(SDK) -resource-dir $(TOOLCHAIN)/lib/swift
               -parse-as-library -module-name Spotifill -O -wmo -enable-library-evolution
 LDFLAGS := -dynamiclib -fuse-ld=lld \
            -install_name @executable_path/Frameworks/libspotifill.dylib \
-           -framework Foundation -framework UIKit -framework SwiftUI \
+           -framework Foundation -framework UIKit -framework SwiftUI -framework StoreKit \
            -L$(SDK)/usr/lib/swift -L$(TOOLCHAIN)/lib/swift/iphoneos -lswiftCore \
            -Wl,@build/aliases.rsp
 
 SRCS := src/objc_runtime.s src/swift_existential.c src/constants.m src/methods.m \
         src/appintents_metadata.c src/duration.c src/foundation16_data.c src/crashlog.m
 SWIFT_SRCS := src/appintents.swift src/clock.swift src/foundation16.swift src/duration_format.swift \
-              src/regex.swift src/swiftui16.swift src/os16.swift src/hosting_configuration.swift
+              src/regex.swift src/swiftui16.swift src/os16.swift src/hosting_configuration.swift src/misc16.swift \
+              src/layout16.swift
 SWIFT_OBJ := build/swift.o
 OUT  := build/libspotifill.dylib
 
