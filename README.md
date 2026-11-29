@@ -5,8 +5,12 @@ No jailbreak tweak: everything happens offline to the IPA.
 
 ```sh
 make                                   # builds build/libspotifill.dylib
-python3 tools/spotifill.py in.ipa -o out.ipa [--dry-run] [--sign] [--keep-extensions]
+python3 tools/spotifill.py in.ipa -o out.ipa [--dry-run] [--file-sharing] [--sign]
+                           [--keep-extensions] [--no-constrained-casts]
 ```
+
+Building needs the theos SDKs (`iPhoneOS15.6.sdk`) and its Linux iOS toolchain for `swiftc`;
+C/Objective-C is built with the system clang and `ld64.lld`.
 
 Install the result with TrollStore or a sideloader (both re-sign it). `--file-sharing` exposes
 the app's Documents folder in the Files app so `spotifill.log` (see below) can be read.
@@ -29,7 +33,10 @@ For every Mach-O in the app it:
 - rewrites Swift 5.7 extended-existential type names (`<shape> <args> Xj`, e.g. `any P<T>`) in
   `__swift5_typeref` to the plain `<proto>_p` form the iOS 15 demangler understands (same
   layout as libspotifill's `swift_getExtendedExistentialTypeMetadata`), fixing up explicit-length
-  name records in `__TEXT,__const`,
+  name records in `__TEXT,__const` and renumbering substitution references (`AA`, `AB`, …) that
+  the rewrite shifts. Where the plain form doesn't fit in place (multi-protocol `any P & Q<X>`),
+  the piece becomes an accessor-function symbolic reference (`0x09`) to a small ARM64 stub in the
+  header padding that calls libspotifill for the plain existential's metadata,
 - saves the originals of `any P<X>` names resolved via `swift_getTypeByMangledNameInContext`
   in the Mach-O header padding (magic `SPFLXJ01`), so libspotifill can still see `X`,
 - redirects `swift_dynamicCast` and `swift_getTypeByMangledNameInContext[InMetadataState]` to
@@ -52,10 +59,15 @@ For every Mach-O in the app it:
 | `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types |
 | `src/hosting_configuration.swift` | `UIHostingConfiguration` (SwiftUI in UIKit cells) |
 | `src/os16.swift` | `OSAllocatedUnfairLock` |
+| `src/misc16.swift` | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource(stringLiteral:)`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
+| `src/layout16.swift` | SwiftUI `Layout` with a small engine (children measured at their ideal size, then placed by the app's `placeSubviews`), `LayoutSubview(s)`, `ProposedViewSize`, `LayoutValueKey`/`layoutValue`, `ViewThatFits` (first child that fits the screen width), `Grid`/`GridRow` (stacks) |
 
 Swift stand-ins are exported under the original mangled names with `@_silgen_name`, or via
 `src/aliases.txt` for initializers (where `@_silgen_name` is ignored) and for type metadata
-accessors, descriptors and conformances of the `SF*` stand-in types. `tools/check_exports.sh`
+accessors, descriptors, conformances, property descriptors (key paths), opaque type descriptors,
+protocol requirement descriptors and async function pointers of the `SF*` stand-in types.
+Types Spotify builds inline (`@frozen` in the iOS 16 SDK) use the same field layout as the
+original; resilient ones can use their own. `tools/check_exports.sh`
 runs after every link and fails the build if an intended export is missing.
 
 ## Analysis tools
@@ -78,8 +90,16 @@ jump-to-NULL crashes from `.ips` reports.
 
 ## Known gaps (Spotify 9.1.82)
 
-Still unresolved: SwiftUI 4 layout (`Layout`, `LayoutSubview(s)`, `ViewThatFits`, `Grid`,
-`ProposedViewSize`), `ContentTransition`, `ImageRenderer`, `LocalizedStringResource`, and 7
-extended-existential names left unrewritten (multi-protocol ones that don't fit in place, and
-names whose substitutions can't be renumbered safely). These crash only if the code using them runs;
-`spotifill.py --dry-run` prints every import left without a polyfill.
+- 2 copies of one extended-existential tuple type with labels are left unrewritten: its
+  substitution references are mixed with label word substitutions that can't be renumbered
+  safely.
+- The `LocalizedStringResource` initializers taking `String.LocalizationValue` (App Intents
+  only; the argument's layout is unknown).
+- Approximations: `ViewThatFits` decides against the screen width, `Grid` doesn't align
+  columns across rows, custom `Layout`s see children at their ideal size only, scroll
+  modifiers / `tint` / `contentTransition` have no visual effect.
+- Remaining unresolved imports are default implementations and descriptors for iOS 16
+  protocol requirements that iOS 15 never calls.
+
+Anything unresolved only crashes if the code using it runs; `spotifill.py --dry-run` prints every
+import left without a polyfill.
