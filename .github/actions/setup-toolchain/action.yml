@@ -1,0 +1,45 @@
+name: Set up the spotifill toolchain
+description: >
+  clang/lld/llvm from apt, plus theos' Linux Swift 5.8 toolchain and the iOS
+  15.6 / 16.5 SDKs (cached) in $THEOS. The stand-ins depend on Swift 5.8's
+  mangling and ABI, so don't swap in a newer Swift / Xcode.
+
+runs:
+  using: composite
+  steps:
+    - name: Install build tools
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        # clang + ld64.lld build the C/ObjC side and link; llvm-nm/-otool/-objdump for checks.
+        sudo apt-get install -y -q clang lld llvm xz-utils
+        # Not every llvm tool (llvm-otool) gets an unversioned link in /usr/bin.
+        llvm-config --bindir >> "$GITHUB_PATH"
+
+    - name: Cache toolchain and SDKs
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ env.THEOS }}/toolchain
+          ${{ env.THEOS }}/sdks
+        key: theos-${{ hashFiles('.github/actions/setup-toolchain/action.yml') }}
+
+    - name: Download toolchain and SDKs
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TOOLCHAIN_URL: https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu20.04.tar.xz
+        SDKS_URL: https://github.com/theos/sdks/releases/download/master-146e41f
+      run: |
+        mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+        curl -fsSL "$TOOLCHAIN_URL" | tar -xJf - -C "$THEOS/toolchain"
+        for sdk in iPhoneOS15.6 iPhoneOS16.5; do
+          curl -fsSL "$SDKS_URL/$sdk.sdk.tar.xz" | tar -xJf - -C "$THEOS/sdks"
+        done
+
+    - name: Show toolchain
+      shell: bash
+      run: |
+        "$THEOS/toolchain/linux/iphone/bin/swiftc" --version
+        ls "$THEOS/sdks"

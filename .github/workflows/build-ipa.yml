@@ -25,10 +25,6 @@ on:
 
 env:
   THEOS: ${{ github.workspace }}/theos
-  # Same toolchain theos installs on Linux: Swift 5.8. The stand-ins depend on
-  # its mangling and ABI, so don't swap in a newer Swift / Xcode.
-  TOOLCHAIN_URL: https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu20.04.tar.xz
-  SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz
 
 jobs:
   build:
@@ -41,32 +37,10 @@ jobs:
       # Keep the IPA URL out of the logs.
       - uses: levibostian/action-hide-sensitive-inputs@v1
 
-      - name: Install build tools
-        run: |
-          sudo apt-get update -q
-          # clang + ld64.lld build the C/ObjC side and link; llvm-nm for the export check.
-          sudo apt-get install -y -q clang lld llvm xz-utils
-
-      - name: Cache toolchain and SDK
-        id: cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ env.THEOS }}/toolchain
-            ${{ env.THEOS }}/sdks
-          key: theos-${{ hashFiles('.github/workflows/build-ipa.yml') }}
-
-      - name: Download toolchain and SDK
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
-          curl -fsSL "$TOOLCHAIN_URL" | tar -xJf - -C "$THEOS/toolchain"
-          curl -fsSL "$SDK_URL" | tar -xJf - -C "$THEOS/sdks"
+      - uses: ./.github/actions/setup-toolchain
 
       - name: Build libspotifill.dylib
-        run: |
-          "$THEOS/toolchain/linux/iphone/bin/swiftc" --version
-          make
+        run: make
 
       - name: Download IPA
         run: |

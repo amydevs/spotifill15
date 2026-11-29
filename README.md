@@ -136,6 +136,33 @@ runs after every link and fails the build if an intended export is missing.
 - `tools/crash_lookup.py CRASH.ips BINARY`: for a "jumped to NULL" crash, names the
   unresolved import that was called (follows lr → branch trampoline → stub → GOT → bind).
 
+## Tests
+
+`make test` (run on every push by `.github/workflows/test.yml`) checks the behaviour and bugs
+fixed so far, without needing a Spotify IPA:
+
+- **Type-name rewriting** against real Swift 5.8 output: `tests/fixture/fixture.swift` is built
+  for iOS 16.1 with `any P<X>` fields, and again with plain `any P`; every rewritten field type
+  must decode to the same type as the plain build (substitution references resolved, so `AA` →
+  `AB` renumbering, literal copies, word substitutions, generics and functions are all covered).
+  A deliberately wrong `AA` must fail that comparison.
+- **The saved-originals table** (found the way libspotifill finds it) and **accessor stubs**, both
+  variants: through `swift_getExtendedExistentialTypeMetadata`, and through
+  `swift_getTypeByMangledNameInContext` for binaries without that import (Spotify 9.0.58).
+- **The patcher end to end** on an IPA wrapping the fixture: nothing weakened, imports bound to
+  libspotifill (including the cast/lookup overrides), minos and `MinimumOSVersion` 15.0,
+  extensions and Watch app removed, file sharing, plist format kept, `--dry-run`.
+- **libspotifill**: no import iOS 15.6 lacks, every intended export present, no accidental
+  shadowing of system symbols, install name and minos.
+- **The per-image table scan** (`src/originals_scan.h`) compiled natively and run on fake images
+  that end at a guard page, including a shared-cache library (the launch crash).
+- Patcher building blocks: load-command insertion, the substitution model, zip extraction
+  safety, plist handling, repacking.
+
+Tests that need the theos toolchain (Swift 5.8 + iPhoneOS15.6/16.5 SDKs) or llvm tools skip
+with the reason when they're missing. What still needs a device: libspotifill's runtime
+behaviour (casts, lookups, stand-ins) inside Spotify.
+
 ## Debugging on device
 
 iOS stops writing crash reports for an app after a number of crashes per day. libspotifill

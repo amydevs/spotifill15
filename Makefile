@@ -38,12 +38,17 @@ build/aliases.rsp: src/aliases.txt
 	@mkdir -p build
 	awk 'NF == 2 { print "-alias", $$1, $$2 }' $< > $@
 
-$(OUT): $(SRCS) $(SWIFT_OBJ) build/aliases.rsp Makefile
+$(OUT): $(SRCS) $(SWIFT_OBJ) build/aliases.rsp Makefile src/originals_scan.h
 	clang $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) $(SWIFT_OBJ)
 	tools/check_exports.sh $@
 	$(if $(SIGN),$(LDID) -S $@)
 
+# Unit tests run anywhere; the fixture/dylib tests need the theos toolchain,
+# iPhoneOS15.6 + 16.5 SDKs and llvm tools (they skip, saying why, without).
+test: $(OUT)
+	THEOS=$(THEOS) python3 -m unittest discover -s tests -v
+
 clean:
 	rm -rf build
 
-.PHONY: all clean
+.PHONY: all clean test

@@ -359,6 +359,7 @@ static const void *resolve_extended_name(const char *name, size_t len, const voi
 #include <mach-o/loader.h>
 
 #include <mach-o/dyld.h>
+#include "originals_scan.h"
 
 // Images that carry a saved-originals table, with their __TEXT range. Filled once
 // per image as it loads (dyld also reports images already loaded when the
@@ -372,43 +373,16 @@ static OriginalsImage gOriginalsImages[16];
 static _Atomic unsigned gOriginalsCount;
 
 static void scan_image_for_originals(const struct mach_header *header, intptr_t slide) {
-    // Only patched images carry a table. Libraries in the dyld shared cache never
-    // do, and their section file offsets are relative to the cache, not the image.
-    if (header->magic != MH_MAGIC_64 || (header->flags & 0x80000000u /* MH_DYLIB_IN_CACHE */)) return;
-    const struct mach_header_64 *mh = (const void *)header;
-    const uint8_t *base = (const uint8_t *)mh;
-    uint64_t firstSection = 0, textStart = 0, textSize = 0;
-    const uint8_t *lc = base + sizeof *mh;
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command *cmd = (const void *)lc;
-        if (cmd->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const void *)lc;
-            if (strcmp(seg->segname, "__TEXT") == 0) {
-                textStart = seg->vmaddr + (uint64_t)slide;
-                textSize = seg->vmsize;
-            }
-            const struct section_64 *sect = (const void *)(seg + 1);
-            for (uint32_t k = 0; k < seg->nsects; k++)
-                if (sect[k].offset && (!firstSection || sect[k].offset < firstSection)) firstSection = sect[k].offset;
-        }
-        lc += cmd->cmdsize;
+    uint64_t textStart, textSize;
+    const uint8_t *blob = spotifill_find_originals(header, slide, &textStart, &textSize);
+    if (!blob) return;
+    os_unfair_lock_lock(&gLock);
+    unsigned n = atomic_load_explicit(&gOriginalsCount, memory_order_relaxed);
+    if (n < sizeof gOriginalsImages / sizeof *gOriginalsImages) {
+        gOriginalsImages[n] = (OriginalsImage){textStart, textStart + textSize, blob};
+        atomic_store_explicit(&gOriginalsCount, n + 1, memory_order_release);
     }
-    // The table sits in the header padding, before the first section and always
-    // inside the (mapped) __TEXT segment.
-    if (!firstSection || !textSize || firstSection > textSize) return;
-    uint64_t start = (sizeof *mh + mh->sizeofcmds + 7) & ~7ull;
-    for (uint64_t o = start; o + 16 <= firstSection; o += 8) {
-        if (memcmp(base + o, "SPFLXJ01", 8) == 0) {
-            os_unfair_lock_lock(&gLock);
-            unsigned n = atomic_load_explicit(&gOriginalsCount, memory_order_relaxed);
-            if (n < sizeof gOriginalsImages / sizeof *gOriginalsImages) {
-                gOriginalsImages[n] = (OriginalsImage){textStart, textStart + textSize, base + o};
-                atomic_store_explicit(&gOriginalsCount, n + 1, memory_order_release);
-            }
-            os_unfair_lock_unlock(&gLock);
-            return;
-        }
-    }
+    os_unfair_lock_unlock(&gLock);
 }
 
 __attribute__((constructor)) static void spotifill_register_originals(void) {

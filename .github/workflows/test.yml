@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-toolchain
+
+      - name: Build libspotifill.dylib
+        run: make
+
+      - name: Run tests
+        # Fail instead of skipping if anything the suite needs is missing.
+        env:
+          SPOTIFILL_REQUIRE_ALL: "1"
+        run: make test
