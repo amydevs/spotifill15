@@ -301,15 +301,60 @@ public struct SFViewThatFits<Content: View>: View {
 }
 
 // MARK: - Grid / GridRow
+//
+// Rows are HStacks of cells. Each cell reports its ideal width per column; the
+// grid keeps the widest per column and gives every cell in that column that
+// width (aligned by the grid's alignment), so columns line up across rows.
 
 private struct SFGridHorizontalSpacingKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
+}
+
+private struct SFGridColumnWidthsKey: EnvironmentKey {
+    static let defaultValue: [Int: CGFloat] = [:]
+}
+
+private struct SFGridCellAlignmentKey: EnvironmentKey {
+    static let defaultValue: HorizontalAlignment = .center
+}
+
+private struct SFGridColumnWidthsPreference: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { max($0, $1) }
+    }
 }
 
 extension EnvironmentValues {
     var sfGridHorizontalSpacing: CGFloat? {
         get { self[SFGridHorizontalSpacingKey.self] }
         set { self[SFGridHorizontalSpacingKey.self] = newValue }
+    }
+
+    fileprivate var sfGridColumnWidths: [Int: CGFloat] {
+        get { self[SFGridColumnWidthsKey.self] }
+        set { self[SFGridColumnWidthsKey.self] = newValue }
+    }
+
+    fileprivate var sfGridCellAlignment: HorizontalAlignment {
+        get { self[SFGridCellAlignmentKey.self] }
+        set { self[SFGridCellAlignmentKey.self] = newValue }
+    }
+}
+
+struct SFGridHost: View {
+    let layout: SFGridLayout
+    let children: _VariadicView.Children
+    @State private var widths: [Int: CGFloat] = [:]
+
+    var body: some View {
+        VStack(alignment: layout.alignment.horizontal, spacing: layout.verticalSpacing) {
+            ForEach(children) { $0 }
+        }
+        .environment(\.sfGridHorizontalSpacing, layout.horizontalSpacing)
+        .environment(\.sfGridColumnWidths, widths)
+        .environment(\.sfGridCellAlignment, layout.alignment.horizontal)
+        .onPreferenceChange(SFGridColumnWidthsPreference.self) { widths = $0 }
     }
 }
 
@@ -320,10 +365,7 @@ public struct SFGridLayout: _VariadicView_UnaryViewRoot {
     public var verticalSpacing: CGFloat?
 
     public func body(children: _VariadicView.Children) -> some View {
-        VStack(alignment: alignment.horizontal, spacing: verticalSpacing) {
-            ForEach(children) { $0 }
-        }
-        .environment(\.sfGridHorizontalSpacing, horizontalSpacing)
+        SFGridHost(layout: self, children: children)
     }
 }
 
@@ -335,13 +377,32 @@ public struct SFGrid<Content: View>: View {
     public var body: some View { _tree }
 }
 
-struct SFGridRowBody<Content: View>: View {
+struct SFGridRowCells: View {
     let alignment: VerticalAlignment?
-    let content: Content
+    let children: _VariadicView.Children
     @Environment(\.sfGridHorizontalSpacing) private var spacing
+    @Environment(\.sfGridColumnWidths) private var widths
+    @Environment(\.sfGridCellAlignment) private var cellAlignment
 
     var body: some View {
-        HStack(alignment: alignment ?? .center, spacing: spacing) { content }
+        HStack(alignment: alignment ?? .center, spacing: spacing) {
+            ForEach(Array(zip(children.indices, children)), id: \.1.id) { column, cell in
+                cell
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: SFGridColumnWidthsPreference.self, value: [column: g.size.width])
+                    })
+                    .frame(width: widths[column], alignment: Alignment(horizontal: cellAlignment, vertical: .center))
+            }
+        }
+    }
+}
+
+struct SFGridRowRoot: _VariadicView_UnaryViewRoot {
+    let alignment: VerticalAlignment?
+
+    func body(children: _VariadicView.Children) -> some View {
+        SFGridRowCells(alignment: alignment, children: children)
     }
 }
 
@@ -352,5 +413,7 @@ public struct SFGridRow<Content: View>: View {
     @usableFromInline
     var content: Content
 
-    public var body: some View { SFGridRowBody(alignment: alignment, content: content) }
+    public var body: some View {
+        _VariadicView.Tree(SFGridRowRoot(alignment: alignment)) { content }
+    }
 }
