@@ -481,6 +481,196 @@ class _ExtExistentialRewriter:
     STUB_AREA = 0x1800  # bytes below the first section reserved for accessor stubs
     STUB_SIZE = 24
 
+    def rewrite_whole_name(self, addr, base, start):
+        """Rewrite every extended-existential piece of the name at `start` at once,
+        turning each substitution reference (`AA`, `AB`, ...) into a literal copy
+        of the node it names, so no renumbering is needed afterwards.
+
+        Substitution numbering (verified against swiftc 5.8 output): Context
+        symbolic references, sugared optionals ('Sg') and bound generics ('G')
+        get numbers; existentials don't (neither `<proto>_p` nor `<shape>...Xj`),
+        and neither do identifiers (including word-substituted ones like
+        `07failureB0`). Returns the new length, or None if unsupported."""
+        buf = self.buf
+        toks = []  # (byte offset in section, token bytes)
+        t = start
+        while buf[base + t] != 0:
+            n = _token_len(buf[base + t])
+            toks.append((t, bytes(buf[base + t:base + t + n])))
+            t += n
+        old_len = t - start
+
+        def target_of(off, tok):
+            return addr + off + 1 + struct.unpack_from("<i", tok, 1)[0]
+
+        def text_at(i):
+            return chr(toks[i][1][0]) if i < len(toks) and len(toks[i][1]) == 1 else ""
+
+        nodes = []   # ('span', first_tok, end_tok) copyable | ('comp',) not copyable
+        pieces = {}  # first_tok -> [end_tok, shape_va, nonunique, replacement tokens]
+        refs = {}    # tok index of 'A' -> node index
+        last = None  # token span of the last complete type, if known
+        open_piece = None
+        k = 0
+        while k < len(toks):
+            off, tok = toks[k]
+            if len(tok) > 1:
+                c = tok[0]
+                if c in (0x01, 0x02):
+                    nodes.append(("span", k, k + 1))
+                    last = (k, k + 1)
+                elif c in (SYMREF_SHAPE_UNIQUE, SYMREF_SHAPE_NONUNIQUE):
+                    if open_piece is not None:
+                        return None  # nested
+                    open_piece = (k, target_of(off, tok), c == SYMREF_SHAPE_NONUNIQUE)
+                elif len(tok) != 5:
+                    return None
+                k += 1
+                continue
+            ch, nxt = text_at(k), text_at(k + 1)
+            if ch == "X" and nxt == "j":
+                if open_piece is None:
+                    return None
+                first, shape_va, nonunique = open_piece
+                pieces[first] = [k + 2, shape_va, nonunique, None]
+                last = (first, k + 2)
+                open_piece = None
+                k += 2
+            elif ch == "S" and nxt == "g":
+                if last is None:
+                    nodes.append(("comp",))
+                else:
+                    nodes.append(("span", last[0], k + 2))
+                    last = (last[0], k + 2)
+                k += 2
+            elif ch == "S":
+                last = (k, k + 2)  # standard type (Sb, SS, Si, ...)
+                k += 2
+            elif ch == "G":
+                nodes.append(("comp",))
+                last = None
+                k += 1
+            elif ch == "A":
+                if not nxt.isupper():
+                    return None
+                refs[k] = ord(nxt) - ord("A")
+                last = (k, k + 2)
+                k += 2
+            elif ch == "q":
+                k += 1
+                while text_at(k).isdigit():
+                    k += 1
+                if text_at(k) != "_":
+                    return None
+                k += 1
+                last = None
+            elif ch.isdigit():
+                # identifier (Demangler::demangleIdentifier); '0' prefix = word substitutions
+                word_substs = False
+                if ch == "0":
+                    k += 1
+                    if text_at(k) == "0":
+                        return None  # punycode
+                    word_substs = True
+                while True:
+                    while word_substs and text_at(k).isalpha():
+                        if text_at(k).isupper():
+                            word_substs = False
+                        k += 1
+                    if text_at(k) == "0":
+                        k += 1
+                        break
+                    num = ""
+                    while text_at(k).isdigit():
+                        num += text_at(k)
+                        k += 1
+                    if not num or int(num) <= 0:
+                        return None
+                    for _ in range(int(num)):
+                        if len(toks[k][1]) != 1:
+                            return None
+                        k += 1
+                    if not word_substs:
+                        break
+                if text_at(k) in ("V", "C", "O", "P", "a"):
+                    return None  # nominal type by name: would get a number
+            else:
+                last = None  # some other operator: type extent no longer tracked
+                k += 1
+        if open_piece is not None or not pieces:
+            return None
+
+        def plain_tokens(piece):
+            info = self.shape(piece[1], piece[2])
+            if info is None:
+                return None
+            protos, special, class_bound = info
+            out = []
+            for n, (kind, tgt) in enumerate(protos):
+                out.append((kind, tgt))
+                if n == 0:
+                    out.append(b"_")
+            if not protos:
+                out.append(b"y")
+            out += [b"X", b"l"] if class_bound else [b"p"]
+            if special == 2:
+                out += [b"X", b"p"]
+            return out
+
+        def emit(k0, k1, depth=0):
+            if depth > 8:
+                return None
+            out = []
+            k = k0
+            while k < k1:
+                if k in pieces:
+                    out += pieces[k][3]
+                    k = pieces[k][0]
+                    continue
+                if k in refs:
+                    idx = refs[k]
+                    if idx >= len(nodes) or nodes[idx][0] != "span":
+                        return None  # composite or out of range: can't copy safely
+                    sub = emit(nodes[idx][1], nodes[idx][2], depth + 1)
+                    if sub is None:
+                        return None
+                    out += sub
+                    k += 2
+                    continue
+                off, tok = toks[k]
+                out.append((tok[0], target_of(off, tok)) if len(tok) == 5 else tok)
+                k += 1
+            return out
+
+        new = None
+        for use_stubs in (False, True):
+            ok = True
+            for first, p in pieces.items():
+                if use_stubs:
+                    stub = self.accessor_stub(p[1], p[2])
+                    p[3] = [(0x09, stub)] if stub is not None else None
+                else:
+                    p[3] = plain_tokens(p)
+                if p[3] is None:
+                    ok = False
+            out = emit(0, len(toks)) if ok else None
+            if out is None:
+                continue
+            enc = bytearray()
+            for tk in out:
+                if isinstance(tk, tuple):
+                    kind, tgt = tk
+                    enc += bytes([kind]) + struct.pack("<i", tgt - (addr + start + len(enc) + 1))
+                else:
+                    enc += tk
+            if len(enc) <= old_len:
+                new = enc
+                break
+        if new is None:
+            return None
+        buf[base + start:base + start + old_len] = new + b"\0" * (old_len - len(new))
+        return len(new)
+
     def accessor_stub(self, shape_va, nonunique):
         """Emit (once per shape) a stub in the header padding:
             adrp x0, shape ; add x0, x0, :lo12:shape ; mov x1, #0
@@ -656,8 +846,17 @@ class _ExtExistentialRewriter:
                 _, ok3 = _substitution_nodes(tail_tokens)
                 remap = (len(prefix_nodes), inside_nodes, new_inside) if ok1 and ok2 and ok3 else None
                 if remap is None:
-                    skipped.append(ref_va)
-                    i += 5
+                    new_len = self.rewrite_whole_name(addr, base, start)
+                    if new_len is None:
+                        skipped.append(ref_va)
+                        i += 5
+                        continue
+                    k = start  # original extent, for the length records
+                    start_va = addr + start
+                    prev = rewritten.get(start_va)
+                    old_len = prev[0] if prev else name_end - start
+                    rewritten[start_va] = (old_len, new_len)
+                    i = start + new_len
                     continue
             # rebuild the tail at its new position
             tail = bytearray()
