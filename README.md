@@ -39,7 +39,9 @@ For every Mach-O in the app it:
   references, `Sg` and `G` get numbers, existentials (`_p`, `Xj`) and identifiers don't — was
   checked against names swiftc 5.8 emits for iOS 16. Where the plain form doesn't fit in place (multi-protocol `any P & Q<X>`),
   the piece becomes an accessor-function symbolic reference (`0x09`) to a small ARM64 stub in the
-  header padding that calls libspotifill for the plain existential's metadata,
+  header padding returning the plain existential's metadata: through the binary's import of
+  `swift_getExtendedExistentialTypeMetadata` (libspotifill) if it has one, otherwise by passing
+  a plain name stored next to the stub to `swift_getTypeByMangledNameInContext`,
 - saves the originals of `any P<X>` names resolved via `swift_getTypeByMangledNameInContext`
   in the Mach-O header padding (magic `SPFLXJ01`), so libspotifill can still see `X`,
 - redirects `swift_dynamicCast` and `swift_getTypeByMangledNameInContext[InMetadataState]` to
@@ -59,7 +61,7 @@ For every Mach-O in the app it:
 | `src/foundation16.swift` | new `URL`/`Locale` APIs, `CMTime: Hashable`, UIKit overlay bits, `UIHostingControllerSizingOptions` |
 | `src/duration_format.swift` | `Duration.formatted`, `.units(...)` / `.time(pattern:)` styles |
 | `src/regex.swift` | Swift `Regex` (literals, `firstMatch`, `matches(of:)`, `contains`, captures) on NSRegularExpression |
-| `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types (`scrollIndicators` / `scrollDismissesKeyboard` applied to the enclosing `UIScrollView`) |
+| `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types (`scrollIndicators` / `scrollDismissesKeyboard` applied to the enclosing `UIScrollView`), `_Overlay/_BackgroundPreferenceModifier` (`overlayPreferenceValue(_:alignment:_:)`) |
 | `src/hosting_configuration.swift` | `UIHostingConfiguration` (SwiftUI in UIKit cells) |
 | `src/os16.swift` | `OSAllocatedUnfairLock` |
 | `src/misc16.swift` | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
@@ -91,7 +93,7 @@ and backtrace, and Objective-C exceptions. Build with `--file-sharing`
 and open it from Files → On My iPhone → Spotify. `tools/crash_lookup.py` explains
 jump-to-NULL crashes from `.ips` reports.
 
-## Known gaps (Spotify 9.1.82)
+## Known gaps (Spotify 9.0.58 – 9.1.82)
 
 Everything Spotify imports unguarded now resolves, and every extended-existential type name is
 rewritten. What remains are approximations:
