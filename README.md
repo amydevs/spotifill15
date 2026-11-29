@@ -4,6 +4,22 @@ Patch a decrypted Spotify 9.0.58 – 9.1.98 IPA (built for iOS 16.1+) so it inst
 on iOS 15.6 – 15.8. No jailbreak tweak: everything happens offline to the IPA. See
 [Supported versions](#supported-versions) for which versions have been tested on device.
 
+## Why
+
+Spotify's lossless tier (up to 24-bit/44.1 kHz FLAC) requires the current app line, which is
+built against the iOS 16 SDK with `MinimumOSVersion` 16.1. Devices that can play lossless
+fine — the **iPod touch (7th gen)**, **iPhone 7 / 7 Plus**, **iPhone 6s / 6s Plus** and
+**iPhone SE (1st gen)** — are left on iOS 15.6 – 15.8 and can't install or launch it.
+
+Lossless first appears in the **9.0.58** build, which Spotify documents as the minimum mobile
+version for the feature — and which is the floor of this patcher's supported range. Anything
+older has no lossless code path to preserve, so the target is pinned to that first
+lossless-capable line. Lossless playback itself needs no patch; only the app's install and
+launch barriers are in the way. The iPod touch 7 on iOS 15.8.8 is the reference device (see
+[Supported versions](#supported-versions)).
+
+## Usage
+
 ```sh
 make                                   # builds build/libspotifill.dylib
 python3 tools/spotifill.py in.ipa -o out.ipa [--dry-run] [--file-sharing] [--sign]
@@ -54,12 +70,12 @@ The app needs iOS 15.6 – 15.8 on an arm64 device.
 
 ## Supported versions
 
-| Spotify | Status |
-|---|---|
-| 9.1.98 | Patches cleanly; not yet tested on device. Adds `RiveRuntime`, the generic `Clock` API, more of the iOS 16 `Locale` API and Regex `wholeMatch` |
-| 9.1.82 | Tested on device |
-| 9.1.60, 9.1.58 | Tested on device |
-| 9.0.58 | Tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply |
+| Spotify        | Status                                                                                                                                         |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| 9.1.98         | Patches cleanly; not yet tested on device. Adds `RiveRuntime`, the generic `Clock` API, more of the iOS 16 `Locale` API and Regex `wholeMatch` |
+| 9.1.82         | Tested on device                                                                                                                               |
+| 9.1.60, 9.1.58 | Tested on device                                                                                                                               |
+| 9.0.58         | Tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply                           |
 
 All of these require iOS 16.1 unpatched. The patched IPA targets **iOS 15** (`MinimumOSVersion`
 15.0); it has been run on an iPod touch (7th generation) with **iOS 15.8.8**. Missing APIs are
@@ -101,22 +117,22 @@ For every Mach-O in the app it:
 
 ## What libspotifill provides
 
-| | |
-|---|---|
-| `src/objc_runtime.s` | `objc_retain_xN` / `objc_release_xN`, `objc_claimAutoreleasedReturnValue` |
-| `src/swift_existential.c` | extended existentials: plain-existential layout, distinct metadata per `any P<X>`, and a `swift_dynamicCast` override that checks `X == Self.Assoc` like iOS 16 |
-| `src/crashlog.m` | logs fatal signals (with Swift's fatal-error text and a frame-pointer backtrace) and ObjC exceptions to `Documents/spotifill.log` |
-| `src/constants.m`, `src/methods.m` | iOS 16 UIKit/StoreKit constants and ~20 ObjC methods (added only where missing) |
-| `src/appintents*.{swift,c}` | `AppDependencyManager` (registrations are dropped) |
-| `src/duration.c`, `src/clock.swift` | `Duration` arithmetic, `ContinuousClock`, and the `Clock` / `InstantProtocol` API it's used through (`now`, `sleep(until:tolerance:)`, `advanced(by:)`, `.continuous`) |
-| `src/foundation16.swift` | new `URL`/`Locale` APIs, `CMTime: Hashable`, UIKit overlay bits, `UIHostingControllerSizingOptions` |
-| `src/duration_format.swift` | `Duration.formatted`, `.units(...)` / `.time(pattern:)` styles |
-| `src/regex.swift` | Swift `Regex` (literals, `firstMatch`, `matches(of:)`, `contains`, captures) on NSRegularExpression |
-| `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types (`scrollIndicators` / `scrollDismissesKeyboard` applied to the enclosing `UIScrollView`), `_Overlay/_BackgroundPreferenceModifier` (`overlayPreferenceValue(_:alignment:_:)`) |
-| `src/hosting_configuration.swift` | `UIHostingConfiguration` (SwiftUI in UIKit cells) |
-| `src/os16.swift` | `OSAllocatedUnfairLock` |
-| `src/misc16.swift` | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
-| `src/layout16.swift` | SwiftUI `Layout` with a small engine (children measured at their ideal size, then placed by the app's `placeSubviews`), `LayoutSubview(s)`, `ProposedViewSize`, `LayoutValueKey`/`layoutValue`, `ViewThatFits` (first child that fits the screen width), `Grid`/`GridRow` (rows of cells with columns aligned across rows) |
+|                                     |                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/objc_runtime.s`                | `objc_retain_xN` / `objc_release_xN`, `objc_claimAutoreleasedReturnValue`                                                                                                                                                                                                                                                                               |
+| `src/swift_existential.c`           | extended existentials: plain-existential layout, distinct metadata per `any P<X>`, and a `swift_dynamicCast` override that checks `X == Self.Assoc` like iOS 16                                                                                                                                                                                         |
+| `src/crashlog.m`                    | logs fatal signals (with Swift's fatal-error text and a frame-pointer backtrace) and ObjC exceptions to `Documents/spotifill.log`                                                                                                                                                                                                                       |
+| `src/constants.m`, `src/methods.m`  | iOS 16 UIKit/StoreKit constants and ~20 ObjC methods (added only where missing)                                                                                                                                                                                                                                                                         |
+| `src/appintents*.{swift,c}`         | `AppDependencyManager` (registrations are dropped)                                                                                                                                                                                                                                                                                                      |
+| `src/duration.c`, `src/clock.swift` | `Duration` arithmetic, `ContinuousClock`, and the `Clock` / `InstantProtocol` API it's used through (`now`, `sleep(until:tolerance:)`, `advanced(by:)`, `.continuous`)                                                                                                                                                                                  |
+| `src/foundation16.swift`            | new `URL`/`Locale` APIs, `CMTime: Hashable`, UIKit overlay bits, `UIHostingControllerSizingOptions`                                                                                                                                                                                                                                                     |
+| `src/duration_format.swift`         | `Duration.formatted`, `.units(...)` / `.time(pattern:)` styles                                                                                                                                                                                                                                                                                          |
+| `src/regex.swift`                   | Swift `Regex` (literals, `firstMatch`, `matches(of:)`, `contains`, captures) on NSRegularExpression                                                                                                                                                                                                                                                     |
+| `src/swiftui16.swift`               | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types (`scrollIndicators` / `scrollDismissesKeyboard` applied to the enclosing `UIScrollView`), `_Overlay/_BackgroundPreferenceModifier` (`overlayPreferenceValue(_:alignment:_:)`)                                             |
+| `src/hosting_configuration.swift`   | `UIHostingConfiguration` (SwiftUI in UIKit cells)                                                                                                                                                                                                                                                                                                       |
+| `src/os16.swift`                    | `OSAllocatedUnfairLock`                                                                                                                                                                                                                                                                                                                                 |
+| `src/misc16.swift`                  | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
+| `src/layout16.swift`                | SwiftUI `Layout` with a small engine (children measured at their ideal size, then placed by the app's `placeSubviews`), `LayoutSubview(s)`, `ProposedViewSize`, `LayoutValueKey`/`layoutValue`, `ViewThatFits` (first child that fits the screen width), `Grid`/`GridRow` (rows of cells with columns aligned across rows)                              |
 
 Swift stand-ins are exported under the original mangled names with `@_silgen_name`, or via
 `src/aliases.txt` for initializers (where `@_silgen_name` is ignored) and for type metadata
