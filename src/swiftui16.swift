@@ -235,3 +235,34 @@ extension View {
         }.frame(width: 0, height: 0))
     }
 }
+
+// MARK: - _OverlayPreferenceModifier / _BackgroundPreferenceModifier (iOS 16)
+//
+// Behind overlayPreferenceValue(_:alignment:_:) / backgroundPreferenceValue(...).
+// @frozen {transform, alignment} like the originals (Spotify builds them inline);
+// iOS 15's overlayPreferenceValue(_:_:) has no alignment, so it's applied with a
+// full-size frame.
+
+@frozen
+public struct SFOverlayPreferenceModifier<Key: PreferenceKey, Overlay: View>: ViewModifier {
+    public var transform: (Key.Value) -> Overlay
+    public var alignment: Alignment
+
+    public func body(content: Content) -> some View {
+        content.overlayPreferenceValue(Key.self) { value in
+            transform(value).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        }
+    }
+}
+
+@frozen
+public struct SFBackgroundPreferenceModifier<Key: PreferenceKey, Overlay: View>: ViewModifier {
+    public var transform: (Key.Value) -> Overlay
+    public var alignment: Alignment
+
+    public func body(content: Content) -> some View {
+        content.backgroundPreferenceValue(Key.self) { value in
+            transform(value).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        }
+    }
+}
