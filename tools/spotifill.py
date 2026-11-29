@@ -479,7 +479,6 @@ class _ExtExistentialRewriter:
 
     keep_constrained = True
     STUB_AREA = 0x1800  # bytes below the first section reserved for accessor stubs
-    STUB_SIZE = 24
 
     def rewrite_whole_name(self, addr, base, start):
         """Rewrite every extended-existential piece of the name at `start` at once,
@@ -672,16 +671,20 @@ class _ExtExistentialRewriter:
         return len(new)
 
     def accessor_stub(self, shape_va, nonunique):
-        """Emit (once per shape) a stub in the header padding:
-            adrp x0, shape ; add x0, x0, :lo12:shape ; mov x1, #0
-            adrp x16, slot ; ldr x16, [x16, :lo12:slot] ; br x16
-        tail-calling swift_getExtendedExistentialTypeMetadata (bound to
-        libspotifill), which returns the plain existential for NULL args."""
-        if self.ext_slot is None:
-            return None
+        """Emit (once per shape) a stub in the header padding that returns the
+        plain existential's metadata for an accessor-function reference (0x09):
+
+        - if the binary imports swift_getExtendedExistentialTypeMetadata (bound
+          to libspotifill, which returns the plain existential for NULL args):
+              adrp x0, shape ; add x0, x0, :lo12:shape ; mov x1, #0
+              adrp x16, slot ; ldr x16, [x16, :lo12:slot] ; br x16
+        - otherwise, through swift_getTypeByMangledNameInContext with the plain
+          name (`<p1>_<p2>...p`) stored just before the code:
+              adr x0, name ; mov x1, #len ; mov x2, #0 ; mov x3, #0
+              adrp x16, slot ; ldr x16, [x16, :lo12:slot] ; br x16"""
         if shape_va in self.stubs:
             return self.stubs[shape_va]
-        if (len(self.stubs) + 1) * self.STUB_SIZE > self.STUB_AREA - 0x800:
+        if self.ext_slot is None and self.name_slot is None:
             return None
         text_vm = next(vm for vm, fo, fs in self.sl._segs if fo == 0 and fs > 0)
         header_end = 32 + self.sl.sizeofcmds
@@ -689,23 +692,60 @@ class _ExtExistentialRewriter:
         area = (first - self.STUB_AREA) & ~15
         if area < header_end + 0x1000:
             return None
-        off = area + len(self.stubs) * self.STUB_SIZE
-        pc = text_vm + off
-        shape = shape_va if nonunique else shape_va - 4  # the entry point skips the UniqueCache word
-        code = [
-            _arm64_adrp(0, pc, shape),
-            _arm64_add_lo12(0, 0, shape),
-            0xD2800001,  # mov x1, #0
-            _arm64_adrp(16, pc + 12, self.ext_slot),
-            _arm64_ldr_lo12(16, 16, self.ext_slot),
-            0xD61F0200,  # br x16
-        ]
-        o = self.sl.base + off
-        if any(self.buf[o:o + self.STUB_SIZE]):
+        off = area + self.stub_cursor
+        if self.ext_slot is not None:
+            pc = text_vm + off
+            shape = shape_va if nonunique else shape_va - 4  # the entry point skips the UniqueCache word
+            code = [
+                _arm64_adrp(0, pc, shape),
+                _arm64_add_lo12(0, 0, shape),
+                0xD2800001,  # mov x1, #0
+                _arm64_adrp(16, pc + 12, self.ext_slot),
+                _arm64_ldr_lo12(16, 16, self.ext_slot),
+                0xD61F0200,  # br x16
+            ]
+            blob = struct.pack("<6I", *code)
+            entry = pc
+        else:
+            info = self.shape(shape_va, nonunique)
+            if info is None:
+                return None
+            protos, special, class_bound = info
+            name_va = text_vm + off
+            name = bytearray()
+            for n, (kind, tgt) in enumerate(protos):
+                name += bytes([kind]) + struct.pack("<i", tgt - (name_va + len(name) + 1))
+                if n == 0:
+                    name += b"_"
+            if not protos:
+                name += b"y"
+            name += b"Xl" if class_bound else b"p"
+            if special == 2:
+                name += b"Xp"
+            code_off = (len(name) + 1 + 3) & ~3  # NUL-terminated, code 4-aligned
+            pc = name_va + code_off
+            imm = name_va - pc
+            code = [
+                0x10000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5),  # adr x0, name
+                0xD2800001 | (len(name) << 5),  # mov x1, #len
+                0xD2800002,  # mov x2, #0
+                0xD2800003,  # mov x3, #0
+                _arm64_adrp(16, pc + 16, self.name_slot),
+                _arm64_ldr_lo12(16, 16, self.name_slot),
+                0xD61F0200,  # br x16
+            ]
+            blob = bytes(name).ljust(code_off, b"\0") + struct.pack("<7I", *code)
+            entry = pc
+        size = (len(blob) + 15) & ~15
+        if self.stub_cursor + size > self.STUB_AREA - 0x800:
             return None
-        self.buf[o:o + self.STUB_SIZE] = struct.pack("<6I", *code)
-        self.stubs[shape_va] = pc
-        return pc
+        o = self.sl.base + off
+        if any(self.buf[o:o + size]):
+            return None
+        self.buf[o:o + len(blob)] = blob
+        self.stub_cursor += size
+        self.stubs[shape_va] = entry
+        return entry
 
     def whole_name_records(self, secs, addr, size, base):
         """Names `<shape> <args> Xj [Sg]` referenced by explicit-length records.
@@ -749,7 +789,9 @@ class _ExtExistentialRewriter:
         keep = self.whole_name_records(secs, addr, size, base)
         self.kept = len(keep)
         self.ext_slot = bound_slot(self.sl, "_swift_getExtendedExistentialTypeMetadata")
+        self.name_slot = bound_slot(self.sl, "_swift_getTypeByMangledNameInContext")
         self.stubs = {}
+        self.stub_cursor = 0
         self.via_stub = 0
         self.originals = {}  # name va -> original tokens (bytes, or (kind, absolute target))
         rewritten = {}  # name start va -> (old_len, new_len)
