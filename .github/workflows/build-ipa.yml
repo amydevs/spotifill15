@@ -1,0 +1,124 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "URL to a decrypted Spotify IPA (9.0.58 – 9.1.98; the build is skipped if empty)"
+        default: ""
+        required: false
+        type: string
+      file_sharing:
+        description: "Expose Documents in the Files app (to read spotifill.log)"
+        default: true
+        required: true
+        type: boolean
+      upload_method:
+        description: "Where to upload the built IPA"
+        default: "artifacts"
+        required: true
+        type: choice
+        options:
+          - artifacts
+          - filebin
+          - both
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+  # Same toolchain theos installs on Linux: Swift 5.8. The stand-ins depend on
+  # its mangling and ABI, so don't swap in a newer Swift / Xcode.
+  TOOLCHAIN_URL: https://github.com/kabiroberai/swift-toolchain-linux/releases/download/v2.3.0/swift-5.8-ubuntu20.04.tar.xz
+  SDK_URL: https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz
+
+jobs:
+  build:
+    # Nothing to patch without an IPA: skip the whole job (shown as skipped).
+    if: ${{ inputs.ipa_url != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep the IPA URL out of the logs.
+      - uses: levibostian/action-hide-sensitive-inputs@v1
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          # clang + ld64.lld build the C/ObjC side and link; llvm-nm for the export check.
+          sudo apt-get install -y -q clang lld llvm xz-utils
+
+      - name: Cache toolchain and SDK
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.THEOS }}/toolchain
+            ${{ env.THEOS }}/sdks
+          key: theos-${{ hashFiles('.github/workflows/build-ipa.yml') }}
+
+      - name: Download toolchain and SDK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL "$TOOLCHAIN_URL" | tar -xJf - -C "$THEOS/toolchain"
+          curl -fsSL "$SDK_URL" | tar -xJf - -C "$THEOS/sdks"
+
+      - name: Build libspotifill.dylib
+        run: |
+          "$THEOS/toolchain/linux/iphone/bin/swiftc" --version
+          make
+
+      - name: Download IPA
+        run: |
+          wget "${{ inputs.ipa_url }}" --no-verbose -O "$RUNNER_TEMP/spotify.ipa"
+          file_type=$(file --mime-type -b "$RUNNER_TEMP/spotify.ipa")
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Not a valid IPA: $file_type"; exit 1
+          fi
+
+      - name: Patch IPA
+        run: |
+          SPOT_VERSION=$(python3 -I - "$RUNNER_TEMP/spotify.ipa" <<'PY'
+          import plistlib, sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          name = next(n for n in z.namelist() if n.count("/") == 2 and n.endswith(".app/Info.plist"))
+          print(plistlib.loads(z.read(name)).get("CFBundleShortVersionString", "unknown"))
+          PY
+          )
+          mkdir -p out
+          OUT="out/Spotify-${SPOT_VERSION}-spotifill.ipa"
+          python3 tools/spotifill.py "$RUNNER_TEMP/spotify.ipa" -o "$OUT" \
+              ${{ inputs.file_sharing && '--file-sharing' || '' }} | tee "$RUNNER_TEMP/patch.log"
+          echo "OUT_IPA=$OUT" >> "$GITHUB_ENV"
+          {
+            echo "### Spotify ${SPOT_VERSION} → $(basename "$OUT")"
+            echo '```'
+            grep -E 'imports -> libspotifill|rewrote|WEAKENED|note:' "$RUNNER_TEMP/patch.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        if: ${{ inputs.upload_method == 'artifacts' || inputs.upload_method == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotifill-IPA
+          path: ${{ env.OUT_IPA }}
+          if-no-files-found: error
+          compression-level: 0  # an IPA is already a zip
+
+      - name: Upload IPA to filebin.net
+        if: ${{ inputs.upload_method == 'filebin' || inputs.upload_method == 'both' }}
+        run: |
+          BIN="spotifill-${{ github.run_id }}-${{ github.run_attempt }}"
+          FILENAME=$(basename "$OUT_IPA")
+          curl -fsS -X POST \
+               -H "Content-Type: application/octet-stream" \
+               --data-binary "@${OUT_IPA}" \
+               "https://filebin.net/${BIN}/${FILENAME}" >/dev/null
+          DOWNLOAD_URL="https://filebin.net/${BIN}/${FILENAME}"
+          echo "Uploaded to: ${DOWNLOAD_URL}"
+          {
+            echo "### 📦 filebin.net download"
+            echo "- **${FILENAME}:** ${DOWNLOAD_URL}"
+            echo "- _Filebin auto-deletes bins after a period of inactivity — download promptly._"
+          } >> "$GITHUB_STEP_SUMMARY"

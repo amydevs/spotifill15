@@ -19,6 +19,39 @@ the app's Documents folder in the Files app so `spotifill.log` (see below) can b
 with ldid instead, keeping the app's entitlements. Paths default to `$THEOS` (`~/git/theos`):
 `sdks/iPhoneOS15.6.sdk` for symbol lists, `toolchain/linux/iphone/bin/ldid` for `--sign`.
 
+## How to build a spotifill IPA using GitHub Actions
+
+> [!NOTE]
+> If this is your first time, complete these steps before starting:
+>
+> 1. Fork this repository using the **Fork** button on the top right.
+> 2. On your fork, open the **Actions** tab and click **I understand my workflows, go ahead and
+>    enable them** (GitHub disables workflows on new forks).
+
+<details>
+  <summary>How to build the spotifill IPA</summary>
+  <ol>
+    <li>Click on <strong>Sync fork</strong>, and if your branch is out-of-date, click on <strong>Update branch</strong>.</li>
+    <li>Navigate to the <strong>Actions tab</strong> in your fork and select <strong>Build IPA</strong> if you're on desktop/widescreen. Tap on <strong>All workflows</strong> and select <strong>Build IPA</strong> if you're on mobile/portrait.</li>
+    <li>Click the <strong>Run workflow</strong> button located on the right side.</li>
+    <li>Prepare a decrypted Spotify .ipa (9.0.58 – 9.1.98, see <a href="#supported-versions">Supported versions</a>) <em>(we cannot provide this due to legal reasons)</em>, then upload it to a file provider (e.g. filebin.net, filemail.com or Dropbox). Paste the URL of the decrypted IPA in the provided field. The URL is masked in the build logs.</li>
+    <li><strong>NOTE:</strong> Make sure to provide a direct download link to the file, not a link to a webpage. Otherwise, the process will fail.</li>
+    <li>Leave <strong>file sharing</strong> on if you want to be able to read <code>spotifill.log</code> from the Files app (see <a href="#debugging-on-device">Debugging on device</a>).</li>
+    <li>Choose where the IPA should go: <strong>artifacts</strong> (attached to the workflow run), <strong>filebin</strong> (a filebin.net link) or <strong>both</strong>.</li>
+    <li>Make sure all inputs are correct, then click <strong>Run workflow</strong> to start the process.</li>
+    <li>Wait for the build to finish (a few minutes; the first run downloads the toolchain and is slower). Open the finished run: the IPA is under <strong>Artifacts</strong> at the bottom (GitHub downloads it as a .zip, unzip it to get the .ipa), and the filebin link is in the run summary. The summary also shows what was patched.</li>
+  </ol>
+</details>
+
+The workflow (`.github/workflows/build-ipa.yml`) builds libspotifill with the same theos
+Swift 5.8 Linux toolchain used locally, then runs `tools/spotifill.py` on the IPA.
+
+## Installation
+
+Install the patched IPA with [**TrollStore**](https://github.com/opa334/TrollStore) (what it's
+been tested with), or a sideloader such as [**SideStore**](https://sidestore.io). Both re-sign it.
+The app needs iOS 15.6 – 15.8 on an arm64 device.
+
 ## Supported versions
 
 | Spotify | Status |
