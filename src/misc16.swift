@@ -208,8 +208,11 @@ extension CGPath {
     }
 }
 
-// MARK: - LocalizedStringResource (only init(stringLiteral:); the String.LocalizationValue
-// initializers are App Intents-only and their argument layout is unknown)
+// MARK: - LocalizedStringResource
+//
+// String.LocalizationValue is resilient (passed by address) with private storage,
+// so the initializers taking one can't read its key; they produce an empty key.
+// Spotify only uses them for App Intents, which don't exist on iOS 15.
 
 public struct SFLocalizedStringResource {
     public enum BundleDescription {
@@ -224,6 +227,24 @@ public struct SFLocalizedStringResource {
     public init(stringLiteral key: String) {
         self.key = key
     }
+
+    // Exported as $s10Foundation23LocalizedStringResourceV_5table6locale6bundle7commentACSSAAE17LocalizationValueV_SSSgAA6LocaleVAC17BundleDescriptionOs06StaticC0VSgtcfC
+    // via src/aliases.txt.
+    public init(spotifill_value value: SFLocalizationValue, table: String?, locale: Locale,
+                bundle: BundleDescription, comment: StaticString?) {
+        self.key = ""
+    }
+
+    // Exported as $s10Foundation23LocalizedStringResourceV19stringInterpolationACSSAAE17LocalizationValueV0cF0V_tcfC
+    // via src/aliases.txt.
+    public init(spotifill_stringInterpolation value: SFLocalizationValue.StringInterpolation) {
+        self.key = ""
+    }
+}
+
+/// Stand-in for String.LocalizationValue (resilient: only ever passed by address).
+public struct SFLocalizationValue {
+    public struct StringInterpolation {}
 }
 
 // MARK: - StoreKit (not available on iOS 15)
