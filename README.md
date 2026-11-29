@@ -34,7 +34,10 @@ For every Mach-O in the app it:
   `__swift5_typeref` to the plain `<proto>_p` form the iOS 15 demangler understands (same
   layout as libspotifill's `swift_getExtendedExistentialTypeMetadata`), fixing up explicit-length
   name records in `__TEXT,__const` and renumbering substitution references (`AA`, `AB`, …) that
-  the rewrite shifts. Where the plain form doesn't fit in place (multi-protocol `any P & Q<X>`),
+  the rewrite shifts (names whose references can't be renumbered are rewritten whole, with each
+  reference replaced by a literal copy of its target). The numbering rule — symbolic type
+  references, `Sg` and `G` get numbers, existentials (`_p`, `Xj`) and identifiers don't — was
+  checked against names swiftc 5.8 emits for iOS 16. Where the plain form doesn't fit in place (multi-protocol `any P & Q<X>`),
   the piece becomes an accessor-function symbolic reference (`0x09`) to a small ARM64 stub in the
   header padding that calls libspotifill for the plain existential's metadata,
 - saves the originals of `any P<X>` names resolved via `swift_getTypeByMangledNameInContext`
@@ -56,11 +59,11 @@ For every Mach-O in the app it:
 | `src/foundation16.swift` | new `URL`/`Locale` APIs, `CMTime: Hashable`, UIKit overlay bits, `UIHostingControllerSizingOptions` |
 | `src/duration_format.swift` | `Duration.formatted`, `.units(...)` / `.time(pattern:)` styles |
 | `src/regex.swift` | Swift `Regex` (literals, `firstMatch`, `matches(of:)`, `contains`, captures) on NSRegularExpression |
-| `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types |
+| `src/swiftui16.swift` | `AnyShape`, `_GeometryActionModifier` (`onGeometryChange`), `UnevenRoundedRectangle`, iOS 16 modifiers returning opaque types (`scrollIndicators` / `scrollDismissesKeyboard` applied to the enclosing `UIScrollView`) |
 | `src/hosting_configuration.swift` | `UIHostingConfiguration` (SwiftUI in UIKit cells) |
 | `src/os16.swift` | `OSAllocatedUnfairLock` |
-| `src/misc16.swift` | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource(stringLiteral:)`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
-| `src/layout16.swift` | SwiftUI `Layout` with a small engine (children measured at their ideal size, then placed by the app's `placeSubviews`), `LayoutSubview(s)`, `ProposedViewSize`, `LayoutValueKey`/`layoutValue`, `ViewThatFits` (first child that fits the screen width), `Grid`/`GridRow` (stacks) |
+| `src/misc16.swift` | `Font.system(size:weight:design:)` with optionals, `AnyTransition.push`, `ContentTransition` and `EnvironmentValues.tint`/`.contentTransition` (stored only), `SpatialTapGesture`, `ImageRenderer`, `CGPath.subtracting`/`.flattened` (approximations), `LocalizedStringResource`, StoreKit `AppTransaction`/`ExternalLinkAccount` (report unavailable) |
+| `src/layout16.swift` | SwiftUI `Layout` with a small engine (children measured at their ideal size, then placed by the app's `placeSubviews`), `LayoutSubview(s)`, `ProposedViewSize`, `LayoutValueKey`/`layoutValue`, `ViewThatFits` (first child that fits the screen width), `Grid`/`GridRow` (rows of cells with columns aligned across rows) |
 
 Swift stand-ins are exported under the original mangled names with `@_silgen_name`, or via
 `src/aliases.txt` for initializers (where `@_silgen_name` is ignored) and for type metadata
@@ -90,16 +93,16 @@ jump-to-NULL crashes from `.ips` reports.
 
 ## Known gaps (Spotify 9.1.82)
 
-- 2 copies of one extended-existential tuple type with labels are left unrewritten: its
-  substitution references are mixed with label word substitutions that can't be renumbered
-  safely.
-- The `LocalizedStringResource` initializers taking `String.LocalizationValue` (App Intents
-  only; the argument's layout is unknown).
-- Approximations: `ViewThatFits` decides against the screen width, `Grid` doesn't align
-  columns across rows, custom `Layout`s see children at their ideal size only, scroll
-  modifiers / `tint` / `contentTransition` have no visual effect.
-- Remaining unresolved imports are default implementations and descriptors for iOS 16
-  protocol requirements that iOS 15 never calls.
+Everything Spotify imports unguarded now resolves, and every extended-existential type name is
+rewritten. What remains are approximations:
 
-Anything unresolved only crashes if the code using it runs; `spotifill.py --dry-run` prints every
-import left without a polyfill.
+- `ViewThatFits` picks the first child that fits the screen width (measuring the space actually
+  offered would mean expanding the view); custom `Layout`s see children at their ideal size only.
+- `EnvironmentValues.tint` / `.contentTransition` are stored but have no visual effect, and
+  `underline(_:pattern:color:)` only affects `Text` (iOS 15 can't underline other views).
+- `LocalizedStringResource`'s `String.LocalizationValue` initializers produce an empty key (the
+  value is private); they're only used by App Intents.
+- Unresolved imports left over are default implementations and descriptors for iOS 16 protocol
+  requirements that iOS 15 never calls.
+
+`spotifill.py --dry-run` prints every import left without a polyfill.
