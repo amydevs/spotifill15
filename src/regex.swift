@@ -14,6 +14,24 @@
 
 import Foundation
 
+/// Compiled expressions, shared across evaluations of the same literal
+/// (NSRegularExpression is immutable and thread-safe; NSCache is thread-safe).
+enum SFRegexCache {
+    private static let cache: NSCache<NSString, NSRegularExpression> = {
+        let c = NSCache<NSString, NSRegularExpression>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func compiled(_ pattern: String, _ options: NSRegularExpression.Options) -> NSRegularExpression? {
+        let key = "\(options.rawValue):\(pattern)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+        cache.setObject(re, forKey: key)
+        return re
+    }
+}
+
 public protocol SFRegexComponent {
     associatedtype RegexOutput
     var regex: SFRegex<RegexOutput> { get }
@@ -27,7 +45,7 @@ public struct SFRegex<Output>: SFRegexComponent {
     init(pattern: String, options: NSRegularExpression.Options) {
         self.pattern = pattern
         self.options = options
-        self.compiled = try? NSRegularExpression(pattern: pattern, options: options)
+        self.compiled = SFRegexCache.compiled(pattern, options)
         if compiled == nil { NSLog("spotifill: unsupported regex literal: %@", pattern) }
     }
 

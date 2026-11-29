@@ -41,6 +41,9 @@ static void spotifill_log(const char *fmt, ...) {
     fsync(gLogFd);
 }
 
+// Name/reason of the last Objective-C exception thrown (see on_objc_exception).
+static char gLastException[768];
+
 static const int kSignals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
 static struct sigaction gPrevious[sizeof kSignals / sizeof *kSignals];
 
@@ -99,6 +102,7 @@ static void log_crash_messages(void) {
 
 static void on_signal(int sig, siginfo_t *info, void *context) {
     spotifill_log("CRASH: signal %d (%s) fault address %p", sig, strsignal(sig), info ? info->si_addr : NULL);
+    if (gLastException[0]) spotifill_log("last objc exception thrown: %s", gLastException);
     ucontext_t *uc = context;
     if (uc && uc->uc_mcontext) {
         _STRUCT_ARM_THREAD_STATE64 *ts = &uc->uc_mcontext->__ss;
@@ -126,19 +130,17 @@ static void on_signal(int sig, siginfo_t *info, void *context) {
 
 static objc_exception_preprocessor gPreviousPreprocessor;
 
+// Every Objective-C exception passes through here when thrown, including ones
+// that are caught, so only remember it (no file I/O); the signal handler logs
+// the last one if the process then dies (an uncaught exception ends in abort).
 static id on_objc_exception(id exception) {
     @try {
         if ([exception isKindOfClass:[NSException class]]) {
             NSException *e = exception;
-            spotifill_log("objc exception thrown: %s: %s", e.name.UTF8String ?: "?", e.reason.UTF8String ?: "(no reason)");
-            NSArray<NSNumber *> *stack = e.callStackReturnAddresses;
-            for (NSUInteger i = 0; i < stack.count && i < 16; i++) {
-                char label[8];
-                snprintf(label, sizeof label, "#%lu", (unsigned long)i);
-                log_frame(label, stack[i].unsignedLongValue);
-            }
+            snprintf(gLastException, sizeof gLastException, "%s: %s", e.name.UTF8String ?: "?",
+                     e.reason.UTF8String ?: "(no reason)");
         } else {
-            spotifill_log("objc exception thrown: %s", object_getClassName(exception));
+            snprintf(gLastException, sizeof gLastException, "%s", object_getClassName(exception));
         }
     } @catch (__unused id ignored) {
     }

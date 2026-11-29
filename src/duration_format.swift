@@ -52,8 +52,20 @@ public struct SFDurationUnitsFormatStyle: FormatStyle {
     var fractionalPart: SFFractionalPartDisplayStrategy
 
     public func format(_ value: SFDuration) -> String {
+        let f = formatter()
+        let seconds = fractionalPart.show ? value.timeInterval : value.timeInterval.rounded(.towardZero)
+        return f.string(from: seconds) ?? ""
+    }
+
+    /// One configured formatter per style and thread (formatters are costly to
+    /// create; per-thread so a configured instance is never shared).
+    private func formatter() -> DateComponentsFormatter {
+        let units = UInt(allowedUnits.reduce(0) { $0 | $1.raw })
+        let key = "spotifill.dcf.\(units).\(width.raw).\(maximumUnitCount ?? -1).\(zeroValueUnits.show)"
+        let cache = Thread.current.threadDictionary
+        if let f = cache[key] as? DateComponentsFormatter { return f }
         let f = DateComponentsFormatter()
-        f.allowedUnits = NSCalendar.Unit(rawValue: UInt(allowedUnits.reduce(0) { $0 | $1.raw }))
+        f.allowedUnits = NSCalendar.Unit(rawValue: units)
         switch width.raw {
         case 0: f.unitsStyle = .full
         case 1: f.unitsStyle = .abbreviated
@@ -62,8 +74,8 @@ public struct SFDurationUnitsFormatStyle: FormatStyle {
         }
         if let maximumUnitCount { f.maximumUnitCount = maximumUnitCount }
         f.zeroFormattingBehavior = zeroValueUnits.show ? .pad : .dropAll
-        let seconds = fractionalPart.show ? value.timeInterval : value.timeInterval.rounded(.towardZero)
-        return f.string(from: seconds) ?? ""
+        cache[key] = f
+        return f
     }
 }
 
