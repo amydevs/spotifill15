@@ -242,6 +242,15 @@ public struct SFLocalizedStringResource {
     }
 }
 
+extension SFLocalizedStringResource {
+    // Exported as $s10Foundation23LocalizedStringResourceV_12defaultValue5table6locale6bundle7commentACs06StaticC0V_SSAAE012LocalizationF0VSSSgAA6LocaleVAC17BundleDescriptionOAJSgtcfC
+    // via src/aliases.txt.
+    public init(spotifill_key key: StaticString, defaultValue: SFLocalizationValue, table: String?,
+                locale: Locale, bundle: BundleDescription, comment: StaticString?) {
+        self.key = key.description
+    }
+}
+
 /// Stand-in for String.LocalizationValue (resilient: only ever passed by address).
 public struct SFLocalizationValue {
     public struct StringInterpolation {}

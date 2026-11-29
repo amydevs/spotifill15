@@ -9,7 +9,7 @@
 import Foundation
 
 @frozen
-public struct SFDuration {
+public struct SFDuration: Sendable {
     public var low: UInt64
     public var high: Int64
 
@@ -139,6 +139,12 @@ extension SFDurationTimePattern {
         @_silgen_name("$ss8DurationV10FoundationE15TimeFormatStyleV7PatternV16hourMinuteSecondAGvgZ")
         get { SFDurationTimePattern(raw: 1) }
     }
+}
+
+extension SFDurationTimeFormatStyle {
+    // Duration.TimeFormatStyle.locale(_:): the time pattern doesn't depend on the locale here.
+    @_silgen_name("$ss8DurationV10FoundationE15TimeFormatStyleV6localeyAeC6LocaleVF")
+    public func spotifill_locale(_ locale: Locale) -> SFDurationTimeFormatStyle { self }
 }
 
 extension FormatStyle where Self == SFDurationTimeFormatStyle {

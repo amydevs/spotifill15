@@ -201,6 +201,65 @@ extension SFRegion {
     }
 }
 
+// Locale.Components / Locale.Language.Components (iOS 16)
+public struct SFLocaleComponents {
+    var identifier: String
+}
+
+public struct SFLanguageComponents {
+    var identifier: String
+}
+
+extension SFLocaleComponents {
+    // Exported as $s10Foundation6LocaleV10ComponentsV10identifierAESS_tcfC via src/aliases.txt.
+    public init(spotifill_identifier identifier: String) {
+        self.identifier = identifier
+    }
+
+    public var spotifill_languageComponents: SFLanguageComponents {
+        @_silgen_name("$s10Foundation6LocaleV10ComponentsV08languageC0AC8LanguageVADVvg")
+        get { SFLanguageComponents(identifier: identifier) }
+    }
+}
+
+extension SFLanguageComponents {
+    public var spotifill_languageCode: SFLanguageCode? {
+        @_silgen_name("$s10Foundation6LocaleV8LanguageV10ComponentsV12languageCodeAC0cF0VSgvg")
+        get { Locale(identifier: identifier).languageCode.map(SFLanguageCode.init(identifier:)) }
+    }
+
+    public var spotifill_script: SFScript? {
+        @_silgen_name("$s10Foundation6LocaleV8LanguageV10ComponentsV6scriptAC6ScriptVSgvg")
+        get { Locale(identifier: identifier).scriptCode.map(SFScript.init(identifier:)) }
+    }
+}
+
+extension SFScript {
+    public var spotifill_identifier: String {
+        @_silgen_name("$s10Foundation6LocaleV6ScriptV10identifierSSvg")
+        get { identifier }
+    }
+}
+
+extension Locale {
+    // static Locale.identifier(_: IdentifierType, from: String) -> String
+    @_silgen_name("$s10Foundation6LocaleV10identifier_4fromSSAC14IdentifierTypeO_SStFZ")
+    public static func spotifill_identifier(_ type: SFLocaleIdentifierType, from string: String) -> String {
+        switch type {
+        case .bcp47: return bcp47(string)
+        case .icu, .cldr: return string.replacingOccurrences(of: "-", with: "_")
+        }
+    }
+}
+
+extension URL {
+    // static URL.temporaryDirectory
+    public static var spotifill_temporaryDirectory: URL {
+        @_silgen_name("$s10Foundation3URLV18temporaryDirectoryACvgZ")
+        get { URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true) }
+    }
+}
+
 // MARK: - CoreMedia
 
 extension CMTime {

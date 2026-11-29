@@ -285,6 +285,21 @@ EXPORT const void *swift_getExtendedExistentialTypeMetadata(const void *nonUniqu
 typedef struct { const char *data; uintptr_t length; } TypeNamePair;
 extern TypeNamePair swift_getTypeName(const void *type, bool qualified);
 
+EXPORT const void *swift_getExtendedExistentialTypeMetadata_unique(const void *uniqueShape,
+                                                                   const void *const *generalizationArgs) {
+    static ext_fn real;
+    static int looked_up;
+    if (!looked_up) {
+        real = (ext_fn)real_symbol("swift_getExtendedExistentialTypeMetadata_unique",
+                                   (void *)swift_getExtendedExistentialTypeMetadata_unique);
+        looked_up = 1;
+    }
+    if (real) return real(uniqueShape, generalizationArgs);  // iOS 16+
+    ShapeInfo info;
+    parse_shape(uniqueShape, false, &info);
+    return constrained_metadata(uniqueShape, false, info.numGenParams, generalizationArgs);
+}
+
 // --- Mangled-name lookup override -------------------------------------------
 
 static by_name_fn real_by_name(void) {

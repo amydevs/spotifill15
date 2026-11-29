@@ -18,6 +18,23 @@ the app's Documents folder in the Files app so `spotifill.log` (see below) can b
 with ldid instead, keeping the app's entitlements. Paths default to `$THEOS` (`~/git/theos`):
 `sdks/iPhoneOS15.6.sdk` for symbol lists, `toolchain/linux/iphone/bin/ldid` for `--sign`.
 
+## Supported versions
+
+| Spotify | Status |
+|---|---|
+| 9.1.98 | Patches cleanly; not yet tested on device. Adds `RiveRuntime`, the generic `Clock` API, more of the iOS 16 `Locale` API and Regex `wholeMatch` |
+| 9.1.82 | Confirmed working on device (launch, playlists, playback) |
+| 9.1.60, 9.1.58 | Patches cleanly; not yet tested on device |
+| 9.0.58 | Patches cleanly; not yet tested on device. Doesn't use SwiftUI's `Layout`, `ViewThatFits` or `Grid`, so the layout approximations don't apply |
+
+All of these require iOS 16.1 unpatched. The patched IPA targets **iOS 15** (`MinimumOSVersion`
+15.0); it has been run on an iPod touch (7th generation) with **iOS 15.8.8**. Missing APIs are
+checked against the iOS 15.6 SDK, so iOS 15.6 – 15.8 is what's covered; earlier iOS 15 releases
+may lack APIs the check assumes are present. arm64 only; the IPA must be decrypted.
+
+Other Spotify versions built for iOS 16 will likely need new stand-ins: run
+`spotifill.py --dry-run` and look at what it reports as weakened.
+
 ## What the patcher does
 
 For every Mach-O in the app it:
@@ -57,7 +74,7 @@ For every Mach-O in the app it:
 | `src/crashlog.m` | logs fatal signals (with Swift's fatal-error text and a frame-pointer backtrace) and ObjC exceptions to `Documents/spotifill.log` |
 | `src/constants.m`, `src/methods.m` | iOS 16 UIKit/StoreKit constants and ~20 ObjC methods (added only where missing) |
 | `src/appintents*.{swift,c}` | `AppDependencyManager` (registrations are dropped) |
-| `src/duration.c`, `src/clock.swift` | `Duration` arithmetic, `ContinuousClock` |
+| `src/duration.c`, `src/clock.swift` | `Duration` arithmetic, `ContinuousClock`, and the `Clock` / `InstantProtocol` API it's used through (`now`, `sleep(until:tolerance:)`, `advanced(by:)`, `.continuous`) |
 | `src/foundation16.swift` | new `URL`/`Locale` APIs, `CMTime: Hashable`, UIKit overlay bits, `UIHostingControllerSizingOptions` |
 | `src/duration_format.swift` | `Duration.formatted`, `.units(...)` / `.time(pattern:)` styles |
 | `src/regex.swift` | Swift `Regex` (literals, `firstMatch`, `matches(of:)`, `contains`, captures) on NSRegularExpression |
@@ -93,7 +110,7 @@ and backtrace, and Objective-C exceptions. Build with `--file-sharing`
 and open it from Files → On My iPhone → Spotify. `tools/crash_lookup.py` explains
 jump-to-NULL crashes from `.ips` reports.
 
-## Known gaps (Spotify 9.0.58 – 9.1.82)
+## Known gaps (Spotify 9.0.58 – 9.1.98)
 
 Everything Spotify imports unguarded now resolves, and every extended-existential type name is
 rewritten. What remains are approximations:

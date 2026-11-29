@@ -173,6 +173,14 @@ public struct SFLayoutSubviews: Equatable, RandomAccessCollection {
     }
 }
 
+extension SFLayoutSubviews {
+    // LayoutSubviews[Int]
+    public subscript(spotifill_index index: Int) -> SFLayoutSubview {
+        @_silgen_name("$s7SwiftUI14LayoutSubviewsVyAA0C7SubviewVSicig")
+        get { self[index] }
+    }
+}
+
 // MARK: - _LayoutRoot + layout engine host
 
 private struct SFChildSizesKey: PreferenceKey {
@@ -287,6 +295,8 @@ public struct SFSizeFittingRoot: _VariadicView_UnaryViewRoot {
     @usableFromInline
     var axes: Axis.Set
 
+    init(axes: Axis.Set) { self.axes = axes }
+
     public func body(children: _VariadicView.Children) -> some View {
         SFViewThatFitsHost(axes: axes, children: children)
     }
@@ -298,6 +308,11 @@ public struct SFViewThatFits<Content: View>: View {
     var _tree: _VariadicView.Tree<SFSizeFittingRoot, Content>
 
     public var body: some View { _tree }
+
+    // Exported as $s7SwiftUI12ViewThatFitsV2in7contentACyxGAA4AxisO3SetV_xyXEtcfC via src/aliases.txt.
+    public init(in axes: Axis.Set, content: () -> Content) {
+        _tree = _VariadicView.Tree(SFSizeFittingRoot(axes: axes)) { content() }
+    }
 }
 
 // MARK: - Grid / GridRow

@@ -100,6 +100,17 @@ extension SFRegex {
         return SFRegex(pattern: pattern, options: options)
     }
 
+    // Regex.wholeMatch(in: Substring) throws -> Match?
+    @_silgen_name("$s17_StringProcessing5RegexV10wholeMatch2inAC0E0Vyx_GSgSs_tKF")
+    public func spotifill_wholeMatch(in input: Substring) throws -> Match? {
+        guard let compiled else { return nil }
+        let base = input.base
+        let range = NSRange(input.startIndex..<input.endIndex, in: base)
+        guard let result = compiled.firstMatch(in: base, options: [.anchored], range: range),
+              result.range == range, let r = Range(result.range, in: base) else { return nil }
+        return Match(output: makeOutput(result, base), range: r)
+    }
+
     // Regex.firstMatch(in: Substring) throws -> Match?
     @_silgen_name("$s17_StringProcessing5RegexV10firstMatch2inAC0E0Vyx_GSgSs_tKF")
     public func spotifill_firstMatch(in input: Substring) throws -> Match? {
@@ -136,6 +147,26 @@ extension BidirectionalCollection where SubSequence == Substring {
 }
 
 extension Collection where Element: Equatable {
+    // ranges<C: Collection>(of: C) -> [Range<Index>] where C.Element == Element
+    @_silgen_name("$sSl17_StringProcessingSQ7ElementRpzrlE6ranges2ofSaySny5IndexQzGGqd___tSlRd__ABQyd__ACRSlF")
+    public func spotifill_ranges<C: Collection>(of other: C) -> [Range<Index>] where C.Element == Element {
+        let needle = Array(other)
+        guard !needle.isEmpty else { return [] }
+        var result: [Range<Index>] = []
+        var i = startIndex
+        while i != endIndex {
+            var j = i, k = 0
+            while k < needle.count, j != endIndex, self[j] == needle[k] { formIndex(after: &j); k += 1 }
+            if k == needle.count {
+                result.append(i..<j)
+                i = j
+            } else {
+                formIndex(after: &i)
+            }
+        }
+        return result
+    }
+
     // split<C: Collection>(separator: C, maxSplits:omittingEmptySubsequences:) where C.Element == Element
     @_silgen_name("$sSl17_StringProcessingSQ7ElementRpzrlE5split9separator9maxSplits25omittingEmptySubsequencesSay11SubSequenceQzGqd___SiSbtSlRd__ABQyd__ACRSlF")
     public func spotifill_split<C: Collection>(separator: C, maxSplits: Int,
