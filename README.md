@@ -6,16 +6,16 @@ on iOS 15.6 – 15.8. No jailbreak tweak: everything happens offline to the IPA.
 
 ## Why
 
-Spotify's lossless tier (up to 24-bit/44.1 kHz FLAC) requires the current app line, which is
-built against the iOS 16 SDK with `MinimumOSVersion` 16.1. Devices that can play lossless
-fine — the **iPod touch (7th gen)**, **iPhone 7 / 7 Plus**, **iPhone 6s / 6s Plus** and
-**iPhone SE (1st gen)** — are left on iOS 15.6 – 15.8 and can't install or launch it.
+Spotify's lossless tier (up to 24-bit/44.1 kHz FLAC) only exists in the current app line,
+which is built against the iOS 16 SDK with `MinimumOSVersion` 16.1. But the devices whose
+hardware can play lossless perfectly well — the **iPod touch (7th gen)**, **iPhone 7 / 7
+Plus**, **iPhone 6s / 6s Plus** and **iPhone SE (1st gen)** — are stuck on iOS 15.6 – 15.8,
+so they can't install or launch that app at all.
 
-Lossless first appears in the **9.0.58** build, which Spotify documents as the minimum mobile
-version for the feature — and which is the floor of this patcher's supported range. Anything
-older has no lossless code path to preserve, so the target is pinned to that first
-lossless-capable line. Lossless playback itself needs no patch; only the app's install and
-launch barriers are in the way. The iPod touch 7 on iOS 15.8.8 is the reference device (see
+The patch removes only those install and launch barriers; lossless playback itself needs no
+patch. The supported range starts at **9.0.58**, the first build with lossless and the
+minimum mobile version Spotify documents for the feature — older builds have no lossless
+code path to preserve. The reference device is an iPod touch 7 on iOS 15.8.8 (see
 [Supported versions](#supported-versions)).
 
 ## Usage
