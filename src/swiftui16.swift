@@ -113,7 +113,66 @@ public struct SFUnevenRoundedRectangle: Shape {
     }
 }
 
-// MARK: - Scroll modifiers (iOS 16): no iOS 15 equivalent, applied as no-ops.
+// MARK: - Scroll modifiers (iOS 16), applied to the enclosing UIScrollView
+//
+// iOS 15 SwiftUI has no API for these, but a SwiftUI ScrollView is a UIScrollView:
+// a zero-size probe view finds the nearest one (an ancestor, or the scroll view
+// beside it when the modifier is on the ScrollView itself) and sets the property.
+
+final class SFScrollViewProbe: UIView {
+    var apply: (UIScrollView) -> Void = { _ in }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        DispatchQueue.main.async { [weak self] in self?.applyToScrollView() }
+    }
+
+    private func applyToScrollView() {
+        guard window != nil else { return }
+        var view: UIView? = superview
+        var depth = 0
+        while let v = view, depth < 12 {
+            if let scroll = v as? UIScrollView {
+                apply(scroll)
+                return
+            }
+            if let scroll = Self.firstScrollView(in: v, around: convert(bounds, to: v), depth: 3) {
+                apply(scroll)
+                return
+            }
+            view = v.superview
+            depth += 1
+        }
+    }
+
+    private static func firstScrollView(in view: UIView, around rect: CGRect, depth: Int) -> UIScrollView? {
+        guard depth > 0 else { return nil }
+        for sub in view.subviews {
+            if let scroll = sub as? UIScrollView, scroll.frame.insetBy(dx: -1, dy: -1).intersects(rect) {
+                return scroll
+            }
+            if let found = firstScrollView(in: sub, around: sub.convert(rect, from: view), depth: depth - 1) {
+                return found
+            }
+        }
+        return nil
+    }
+}
+
+struct SFScrollViewTweak: UIViewRepresentable {
+    let apply: (UIScrollView) -> Void
+
+    func makeUIView(context: Context) -> SFScrollViewProbe {
+        let v = SFScrollViewProbe()
+        v.isUserInteractionEnabled = false
+        v.apply = apply
+        return v
+    }
+
+    func updateUIView(_ view: SFScrollViewProbe, context: Context) {
+        view.apply = apply
+    }
+}
 
 public struct SFScrollIndicatorVisibility {
     var raw: Int  // 0 automatic, 1 visible, 2 hidden, 3 never
@@ -155,11 +214,24 @@ extension View {
 
     @_silgen_name("$s7SwiftUI4ViewPAAE16scrollIndicators_4axesQrAA25ScrollIndicatorVisibilityV_AA4AxisO3SetVtF")
     public func spotifill_scrollIndicators(_ visibility: SFScrollIndicatorVisibility, axes: Axis.Set) -> some View {
-        self
+        // 2 hidden, 3 never: hide; 0 automatic / 1 visible: show
+        let show = visibility.raw < 2
+        return background(SFScrollViewTweak { scroll in
+            if axes.contains(.vertical) { scroll.showsVerticalScrollIndicator = show }
+            if axes.contains(.horizontal) { scroll.showsHorizontalScrollIndicator = show }
+        }.frame(width: 0, height: 0))
     }
 
     @_silgen_name("$s7SwiftUI4ViewPAAE23scrollDismissesKeyboardyQrAA06ScrolleF4ModeVF")
     public func spotifill_scrollDismissesKeyboard(_ mode: SFScrollDismissesKeyboardMode) -> some View {
-        self
+        // 0 automatic, 1 immediately, 2 interactively, 3 never
+        background(SFScrollViewTweak { scroll in
+            switch mode.raw {
+            case 1: scroll.keyboardDismissMode = .onDrag
+            case 2: scroll.keyboardDismissMode = .interactive
+            case 3: scroll.keyboardDismissMode = .none
+            default: break
+            }
+        }.frame(width: 0, height: 0))
     }
 }
