@@ -29,6 +29,7 @@
 //             GenericRequirementDescriptor x ReqSig.reqs, then x GenSig.reqs
 
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <stdbool.h>
@@ -54,6 +55,7 @@ enum {
 };
 
 enum { kMaxArgs = 8, kMaxProtocols = 16, kMaxSameType = 8 };
+enum { kMetadataKindExistential = 0x303 };
 
 // --- iOS 15 runtime entry points we build on -------------------------------
 
@@ -205,12 +207,26 @@ typedef struct Constrained {
     ShapeInfo info;
 } Constrained;
 
+// Writers (rare: once per distinct `any P<X>`) take gLock and publish fully built
+// entries at the head with a release store; entries are never removed or changed,
+// so readers walk the list lock-free after an acquire load.
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
-static Constrained *gConstrained;
+static _Atomic(Constrained *) gConstrained;
+
+static Constrained *constrained_head(void) {
+    return atomic_load_explicit(&gConstrained, memory_order_acquire);
+}
 
 static Constrained *find_by_metadata(const void *metadata) {
-    for (Constrained *c = gConstrained; c; c = c->next)
+    for (Constrained *c = constrained_head(); c; c = c->next)
         if (c->metadata == metadata) return c;
+    return NULL;
+}
+
+static Constrained *find_by_args(const void *shape, unsigned numArgs, const void *const *args) {
+    for (Constrained *c = constrained_head(); c; c = c->next)
+        if (c->shape == shape && c->numArgs == numArgs && memcmp(c->args, args, numArgs * sizeof *args) == 0)
+            return c;
     return NULL;
 }
 
@@ -235,15 +251,8 @@ static const void *constrained_metadata(const void *shape, bool nonUnique, unsig
         return plain_metadata(&info);
     if (numArgs > kMaxArgs) numArgs = kMaxArgs;
 
-    os_unfair_lock_lock(&gLock);
-    for (Constrained *c = gConstrained; c; c = c->next) {
-        if (c->shape == shape && c->numArgs == numArgs &&
-            memcmp(c->args, args, numArgs * sizeof *args) == 0) {
-            os_unfair_lock_unlock(&gLock);
-            return c->metadata;
-        }
-    }
-    os_unfair_lock_unlock(&gLock);
+    Constrained *existing = find_by_args(shape, numArgs, args);
+    if (existing) return existing->metadata;
 
     const void *plain = plain_metadata(&info);  // may re-enter the runtime: no lock held
     Constrained *c = calloc(1, sizeof *c);
@@ -255,14 +264,15 @@ static const void *constrained_metadata(const void *shape, bool nonUnique, unsig
     c->plain = plain;
 
     os_unfair_lock_lock(&gLock);
-    for (Constrained *e = gConstrained; e; e = e->next) {  // lost a race: use the winner
-        if (e->shape == shape && e->numArgs == numArgs && memcmp(e->args, args, numArgs * sizeof *args) == 0) {
-            os_unfair_lock_unlock(&gLock);
-            return e->metadata;
-        }
+    existing = find_by_args(shape, numArgs, args);  // lost a race: use the winner
+    if (existing) {
+        os_unfair_lock_unlock(&gLock);
+        free((uint8_t *)c->metadata - 8);
+        free(c);
+        return existing->metadata;
     }
-    c->next = gConstrained;
-    gConstrained = c;
+    c->next = atomic_load_explicit(&gConstrained, memory_order_relaxed);
+    atomic_store_explicit(&gConstrained, c, memory_order_release);
     os_unfair_lock_unlock(&gLock);
     return c->metadata;
 }
@@ -348,44 +358,69 @@ static const void *resolve_extended_name(const char *name, size_t len, const voi
 //   "SPFLXJ01", u32 count, u32 pad, {i32 rel->name, i32 rel->original, u32 len}[count], originals...
 #include <mach-o/loader.h>
 
-static const uint8_t *find_originals_blob(const void *ptr) {
-    static struct { const void *mh; const uint8_t *blob; } cache[8];
-    static unsigned cached;
-    Dl_info info;
-    if (!dladdr(ptr, &info) || !info.dli_fbase) return NULL;
-    const struct mach_header_64 *mh = info.dli_fbase;
-    os_unfair_lock_lock(&gLock);
-    for (unsigned i = 0; i < cached; i++) {
-        if (cache[i].mh == mh) {
-            const uint8_t *b = cache[i].blob;
-            os_unfair_lock_unlock(&gLock);
-            return b;
-        }
-    }
-    os_unfair_lock_unlock(&gLock);
+#include <mach-o/dyld.h>
 
+// Images that carry a saved-originals table, with their __TEXT range. Filled once
+// per image as it loads (dyld also reports images already loaded when the
+// callback is registered); lookups are a lock-free range check.
+typedef struct {
+    uintptr_t start, end;
+    const uint8_t *blob;
+} OriginalsImage;
+
+static OriginalsImage gOriginalsImages[16];
+static _Atomic unsigned gOriginalsCount;
+
+static void scan_image_for_originals(const struct mach_header *header, intptr_t slide) {
+    // Only patched images carry a table. Libraries in the dyld shared cache never
+    // do, and their section file offsets are relative to the cache, not the image.
+    if (header->magic != MH_MAGIC_64 || (header->flags & 0x80000000u /* MH_DYLIB_IN_CACHE */)) return;
+    const struct mach_header_64 *mh = (const void *)header;
     const uint8_t *base = (const uint8_t *)mh;
-    uint64_t firstSection = 0;
+    uint64_t firstSection = 0, textStart = 0, textSize = 0;
     const uint8_t *lc = base + sizeof *mh;
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         const struct load_command *cmd = (const void *)lc;
         if (cmd->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const void *)lc;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                textStart = seg->vmaddr + (uint64_t)slide;
+                textSize = seg->vmsize;
+            }
             const struct section_64 *sect = (const void *)(seg + 1);
             for (uint32_t k = 0; k < seg->nsects; k++)
                 if (sect[k].offset && (!firstSection || sect[k].offset < firstSection)) firstSection = sect[k].offset;
         }
         lc += cmd->cmdsize;
     }
-    const uint8_t *blob = NULL;
+    // The table sits in the header padding, before the first section and always
+    // inside the (mapped) __TEXT segment.
+    if (!firstSection || !textSize || firstSection > textSize) return;
     uint64_t start = (sizeof *mh + mh->sizeofcmds + 7) & ~7ull;
     for (uint64_t o = start; o + 16 <= firstSection; o += 8) {
-        if (memcmp(base + o, "SPFLXJ01", 8) == 0) { blob = base + o; break; }
+        if (memcmp(base + o, "SPFLXJ01", 8) == 0) {
+            os_unfair_lock_lock(&gLock);
+            unsigned n = atomic_load_explicit(&gOriginalsCount, memory_order_relaxed);
+            if (n < sizeof gOriginalsImages / sizeof *gOriginalsImages) {
+                gOriginalsImages[n] = (OriginalsImage){textStart, textStart + textSize, base + o};
+                atomic_store_explicit(&gOriginalsCount, n + 1, memory_order_release);
+            }
+            os_unfair_lock_unlock(&gLock);
+            return;
+        }
     }
-    os_unfair_lock_lock(&gLock);
-    if (cached < 8) cache[cached++] = (typeof(cache[0])){mh, blob};
-    os_unfair_lock_unlock(&gLock);
-    return blob;
+}
+
+__attribute__((constructor)) static void spotifill_register_originals(void) {
+    _dyld_register_func_for_add_image(scan_image_for_originals);
+}
+
+static const uint8_t *find_originals_blob(const void *ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    unsigned n = atomic_load_explicit(&gOriginalsCount, memory_order_acquire);
+    for (unsigned i = 0; i < n; i++)
+        if (p >= gOriginalsImages[i].start && p < gOriginalsImages[i].end) return gOriginalsImages[i].blob;
+    return NULL;
 }
 
 static const char *original_name(const char *name, size_t *len) {
@@ -489,7 +524,6 @@ static bool satisfies_same_type(const Constrained *c, const void *type) {
 
 extern const void *swift_getObjectType(const void *object);
 
-enum { kMetadataKindExistential = 0x303 };
 
 // The concrete type of the value in `src` (of static type `srcType`). iOS 15's
 // swift_getDynamicType returns the existential type itself for class-bound
@@ -514,15 +548,17 @@ static const void *dynamic_type(void *src, const void *srcType) {
     return swift_getDynamicType(src, srcType, false);
 }
 
-EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const void *targetType, size_t flags) {
+EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const void *targetType, size_t flags);
+
+static cast_fn real_dynamic_cast(void) {
     static cast_fn real;
     if (!real) real = (cast_fn)real_symbol("swift_dynamicCast", (void *)swift_dynamicCast);
+    return real;
+}
 
-    os_unfair_lock_lock(&gLock);
-    Constrained *c = find_by_metadata(targetType);
-    os_unfair_lock_unlock(&gLock);
-    if (!c) return real(dest, src, srcType, targetType, flags);
-
+// Slow path, kept out of line so the common case stays a few instructions.
+__attribute__((noinline)) static bool constrained_cast(Constrained *c, void *dest, void *src, const void *srcType,
+                                                       size_t flags) {
     // Decide on the associated-type constraint ourselves, then let the old runtime
     // do the plain protocol cast against the original metadata (same layout) so it
     // never sees our copy.
@@ -538,5 +574,15 @@ EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const 
         }
         return false;
     }
-    return real(dest, src, srcType, c->plain, flags);
+    return real_dynamic_cast()(dest, src, srcType, c->plain, flags);
+}
+
+EXPORT bool swift_dynamicCast(void *dest, void *src, const void *srcType, const void *targetType, size_t flags) {
+    // Fast path: our constrained metadata are existential metadata, so anything
+    // else (the vast majority of casts) goes straight to the runtime.
+    if (targetType && ((const uintptr_t *)targetType)[0] == kMetadataKindExistential && constrained_head()) {
+        Constrained *c = find_by_metadata(targetType);
+        if (c) return constrained_cast(c, dest, src, srcType, flags);
+    }
+    return real_dynamic_cast()(dest, src, srcType, targetType, flags);
 }
